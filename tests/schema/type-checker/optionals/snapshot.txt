@@ -1,0 +1,12 @@
+root.RootErr.a: schema type '?[]bool' (optional) requires this Zig struct field to have a default value
+root.RootErr.a: has type '[]bool' which is incompatible with '?[]bool'
+root.RootErr.b: schema type '?{:}bool' (optional) requires this Zig struct field to have a default value
+root.RootErr.b: has type 'dynamic.Dictionary(bool)' which is incompatible with '?{:}bool'
+root.RootErr.c: schema type '?bool' (optional) requires this Zig struct field to have a default value
+root.RootErr.c: has type 'bool' which is incompatible with '?bool'
+root.RootErr1.a: schema type '?[]bool' (optional) requires this Zig struct field to have a default value
+root.RootErr1.a: has type 'dynamic.ArrayList(bool)' which is incompatible with '?[]bool'
+root.RootErr1.b: schema type '?{:}bool' (optional) requires this Zig struct field to have a default value
+root.RootErr1.b: has type 'dynamic.Dictionary(bool)' which is incompatible with '?{:}bool'
+root.RootErr1.c: schema type '?bool' (optional) requires this Zig struct field to have a default value
+root.RootErr1.c: has type 'bool' which is incompatible with '?bool'
