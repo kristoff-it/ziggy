@@ -317,6 +317,7 @@ fn validateFieldExpr(
                         return validateFieldExpr(
                             arena,
                             err,
+                            seen,
                             schema_src,
                             ast,
                             T,
