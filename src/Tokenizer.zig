@@ -266,32 +266,21 @@ pub const Token = struct {
                     try w.writeByte(value);
                 },
                 'u' => {
-                    var value: u32 = 0;
-
                     last_slash_idx += 4;
-                    for (slice[slash_idx + 2 .. last_slash_idx]) |digit| switch (digit) {
-                        '0'...'9' => {
-                            value *= 16;
-                            value += digit - '0';
-                        },
-                        'a'...'f' => {
-                            value *= 16;
-                            value += digit - 'a' + 10;
-                        },
-                        'A'...'F' => {
-                            value *= 16;
-                            value += digit - 'A' + 10;
-                        },
-                        else => unreachable,
-                    };
+                    const unit = parseUnicodeEscape(slice[slash_idx..]).?;
+                    var codepoint: u21 = unit;
 
-                    if (value > 0x10ffff) {
-                        try w.writeAll("�");
-                        continue;
+                    // characters above U+FFFF are written as two escapes
+                    if (std.unicode.utf16IsHighSurrogate(unit)) {
+                        const low = parseUnicodeEscape(slice[last_slash_idx..]) orelse 0;
+                        if (std.unicode.utf16DecodeSurrogatePair(&.{ unit, low })) |pair| {
+                            codepoint = pair;
+                            last_slash_idx += 6;
+                        } else |_| {}
                     }
 
                     var buf: [4]u8 = undefined;
-                    const len = std.unicode.utf8Encode(@intCast(value), &buf) catch {
+                    const len = std.unicode.utf8Encode(codepoint, &buf) catch {
                         try w.writeAll("�");
                         continue;
                     };
@@ -305,6 +294,12 @@ pub const Token = struct {
         try w.writeAll(slice[last_slash_idx..]);
     }
 };
+
+/// The value of the '\uXXXX' escape sequence that `bytes` starts with.
+fn parseUnicodeEscape(bytes: []const u8) ?u16 {
+    if (bytes.len < 6 or !std.mem.startsWith(u8, bytes, "\\u")) return null;
+    return std.fmt.parseInt(u16, bytes[2..6], 16) catch unreachable;
+}
 
 const State = enum {
     start,
@@ -1423,4 +1418,30 @@ test "string escapes" {
         .eof,
     }, false, .none);
     // zig fmt: on
+}
+
+test "surrogate pairs" {
+    const cases: []const struct { [:0]const u8, []const u8 } = &.{
+        .{ "\"\\ud83d\\ude00\"", "😀" },
+        .{ "\"a\\uD800\\uDC00b\"", "a\u{10000}b" },
+        .{ "\"\\udbff\\udfff\\udbff\\udfff\"", "\u{10ffff}\u{10ffff}" },
+        .{ "\"\\u00e9\\ud7ff\\ue000\"", "é\u{d7ff}\u{e000}" },
+        // half a pair
+        .{ "\"\\ud83d\"", "�" },
+        .{ "\"\\ud83dx\\ude00\"", "�x�" },
+        .{ "\"\\ude00\\ud83d\"", "��" },
+        .{ "\"\\ud83d\\u0041\\n\"", "�A\n" },
+        .{ "\"\\ud83d\\ud83d\\ude00\"", "�😀" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        var t: Tokenizer = .init(.none);
+        const tok = t.next(case[0], true);
+        try std.testing.expectEqual(0, t.first_invalid.start);
+
+        var out: Writer.Allocating = .init(std.testing.allocator);
+        defer out.deinit();
+        try tok.parseBytesWithEscapes(case[0], &out.writer);
+        try std.testing.expectEqualStrings(case[1], out.written());
+    }
 }
