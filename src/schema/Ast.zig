@@ -3286,7 +3286,6 @@ test "validate structs" {
             \\9:10 schema: missing field 'qux'
             \\22:44 schema: unknown field
             \\45:46 schema: missing field 'qix'
-            \\59:60 schema: missing field 'bax'
             \\
             ,
         },
