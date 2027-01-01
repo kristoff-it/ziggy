@@ -59,7 +59,7 @@ fn serializeDynamic(
                 s,
                 un.value.*,
                 indent_level,
-                depth,
+                depth + 1,
             );
             try w.writeAll(")");
         },
@@ -72,7 +72,7 @@ fn serializeDynamic(
         .array => |array| {
             try w.writeAll("[");
             for (array, 0..) |e, idx| {
-                try @TypeOf(e).ziggy_options.serialize.?(s, e, indent_level, depth);
+                try @TypeOf(e).ziggy_options.serialize.?(s, e, indent_level, depth + 1);
                 if (idx < array.len - 1) {
                     try w.writeAll(", ");
                 }
@@ -159,12 +159,18 @@ pub fn Dictionary(comptime T: type) type {
             const w = s.writer;
             const opts = s.opts;
 
-            const omit_curlies = opts.omit_top_level_curlies and depth == 0 and
-                value.container_kind == .@"struct";
-            const indent = if (omit_curlies) indent_level else indent_level + 1;
-            const item_count = value.fields.count();
+            // only a map can have any key
+            var kind = value.container_kind;
+            for (value.fields.keys()) |key| if (!isFieldName(key)) {
+                kind = .dict;
+            };
 
-            switch (value.container_kind) {
+            const item_count = value.fields.count();
+            const omit_curlies = opts.omit_top_level_curlies and depth == 0 and
+                kind == .@"struct" and item_count > 0;
+            const indent = if (omit_curlies) indent_level else indent_level + 1;
+
+            switch (kind) {
                 .@"struct" => if (!omit_curlies) try w.writeAll(".{"),
                 .dict => try w.writeAll("{"),
             }
@@ -172,7 +178,7 @@ pub fn Dictionary(comptime T: type) type {
 
             var idx: usize = 1;
             var fields_it = value.fields.iterator();
-            switch (value.container_kind) {
+            switch (kind) {
                 .@"struct" => {
                     while (fields_it.next()) |entry| : (idx += 1) {
                         if (opts.whitespace == .minified) {
@@ -191,9 +197,9 @@ pub fn Dictionary(comptime T: type) type {
                 .dict => {
                     while (fields_it.next()) |entry| : (idx += 1) {
                         if (opts.whitespace == .minified) {
-                            try w.print("\"{s}\":", .{entry.key_ptr.*});
+                            try w.print("\"{f}\":", .{std.zig.fmtString(entry.key_ptr.*)});
                         } else {
-                            try w.print("\"{s}\": ", .{entry.key_ptr.*});
+                            try w.print("\"{f}\": ", .{std.zig.fmtString(entry.key_ptr.*)});
                         }
                         try s.serializeOne(entry.value_ptr.*, indent, depth + 1);
                         if (idx < item_count) {
@@ -215,7 +221,7 @@ pub fn Dictionary(comptime T: type) type {
             first: Token,
             top_lvl: bool,
         ) Deserializer.Error!Self {
-            var result: Self = .empty;
+            var result: Self = .empty_struct;
             var field_token = if (top_lvl and first.tag == .identifier)
                 first
             else switch (first.tag) {
@@ -224,15 +230,10 @@ pub fn Dictionary(comptime T: type) type {
                     return if (top_lvl) result else d.unexpected(first);
                 },
                 .lb => return deserializeDict(d, first),
-                .dotlb => blk: {
-                    const tok = try d.next();
-                    if (tok.tag != .identifier) return d.unexpected(tok);
-                    break :blk tok;
-                },
+                .dotlb => try d.next(),
                 else => return d.unexpected(first),
             };
 
-            assert(field_token.tag == .identifier);
             while (true) {
                 switch (field_token.tag) {
                     .identifier => {},
@@ -261,8 +262,12 @@ pub fn Dictionary(comptime T: type) type {
                 const gop = try result.fields.getOrPut(d.gpa, name);
                 if (gop.found_existing) return d.duplicateField(field_token);
                 gop.value_ptr.* = try d.deserializeOne(T, try d.next(), false);
-                if (d.peek() == .comma) _ = try d.next();
+                const has_comma = d.peek() == .comma;
+                if (has_comma) _ = try d.next();
                 field_token = try d.next();
+                if (!has_comma and field_token.tag == .identifier) {
+                    return d.unexpected(field_token);
+                }
                 continue;
             }
             comptime unreachable;
@@ -282,10 +287,7 @@ pub fn Dictionary(comptime T: type) type {
                     else => return d.unexpected(field_token),
                 }
 
-                const name = blk: {
-                    const raw = field_token.loc.slice(d.src)[1..]; // skip first '"'
-                    break :blk raw[0 .. raw.len - 1]; // skip second '"'
-                };
+                const name = try d.deserializeOne([]const u8, field_token, false);
 
                 const colon = try d.next();
                 if (colon.tag != .colon) return d.unexpected(colon);
@@ -293,13 +295,24 @@ pub fn Dictionary(comptime T: type) type {
                 const gop = try result.fields.getOrPut(d.gpa, name);
                 if (gop.found_existing) return d.duplicateField(field_token);
                 gop.value_ptr.* = try d.deserializeOne(T, try d.next(), false);
-                if (d.peek() == .comma) _ = try d.next();
+                const has_comma = d.peek() == .comma;
+                if (has_comma) _ = try d.next();
                 field_token = try d.next();
+                if (!has_comma and field_token.tag != .rb) {
+                    return d.unexpected(field_token);
+                }
                 continue;
             }
             comptime unreachable;
         }
     };
+}
+
+/// True if the tokenizer reads '.' followed by `key` as an identifier.
+fn isFieldName(key: []const u8) bool {
+    if (key.len == 0 or std.ascii.isDigit(key[0])) return false;
+    for (key) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
+    return true;
 }
 
 pub fn ArrayList(T: type) type {
@@ -565,4 +578,66 @@ test "roundtrip dynamic" {
     try root.serialize(result, .{}, &aw.writer);
 
     try std.testing.expectEqualStrings(case, aw.written());
+}
+
+test "escapes in keys" {
+    const case =
+        \\{
+        \\    "a\"b": 1,
+        \\    "c\\d\n\x01": 2,
+        \\    "é": 3,
+        \\}
+    ;
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var meta: Deserializer.Meta = .init;
+    const result = try deserializeLeaky(Dictionary(u32), arena, case, &meta, .{});
+    try std.testing.expectEqual(1, result.fields.get("a\"b"));
+    try std.testing.expectEqual(2, result.fields.get("c\\d\n\x01"));
+    try std.testing.expectEqual(3, result.fields.get("é"));
+
+    var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw.deinit();
+    try root.serialize(result, .{}, &aw.writer);
+    try std.testing.expectEqualStrings(case, aw.written());
+
+    try std.testing.expectError(
+        error.DuplicateField,
+        deserializeLeaky(Dictionary(u32), arena, "{ \"a\": 1, \"\\u0061\": 2 }", &meta, .{}),
+    );
+}
+
+test "structs stay structs" {
+    const cases: []const []const u8 = &.{
+        ".a=.{.b=1,.c={\"d\":.{}}}",
+        "{\"a\":.{.b=1},\"c\":{}}",
+        "[.{.a=1}, {\"a\":1}]",
+        ".a(.{.b=1})",
+        ".{}",
+        "{}",
+    };
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    for (cases) |case| {
+        const src = try arena.dupeSentinel(u8, case, 0);
+        var meta: Deserializer.Meta = .init;
+        const value = try deserializeLeaky(Dynamic, arena, src, &meta, .{});
+
+        var aw: std.Io.Writer.Allocating = .init(arena);
+        try root.serialize(value, .{ .whitespace = .minified }, &aw.writer);
+        try std.testing.expectEqualStrings(case, aw.written());
+    }
+
+    // a key that can't be a field name needs a map
+    var dict: Dictionary(u32) = .empty_struct;
+    try dict.fields.put(arena, "a b", 1);
+    var aw: std.Io.Writer.Allocating = .init(arena);
+    try root.serialize(dict, .{ .whitespace = .minified }, &aw.writer);
+    try std.testing.expectEqualStrings("{\"a b\":1}", aw.written());
 }

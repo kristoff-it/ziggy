@@ -578,15 +578,10 @@ pub fn deserializeOne(d: *const Deserializer, T: type, first: Token, top_lvl: bo
                     } else return d.unexpected(first);
                 },
                 .lb => return try d.deserializeDict(T, &result, info, &seen, first),
-                .dotlb => blk: {
-                    const tok = try d.next();
-                    if (tok.tag != .identifier) return d.unexpected(tok);
-                    break :blk tok;
-                },
+                .dotlb => try d.next(),
                 else => return d.unexpectedValue(first),
             };
 
-            assert(field_token.tag == .identifier);
             outer: while (true) { // this is safe because we're filling `seen`
                 switch (field_token.tag) {
                     .identifier => {},
@@ -714,7 +709,7 @@ pub fn deserializeOne(d: *const Deserializer, T: type, first: Token, top_lvl: bo
                                 continue;
                             },
                             .rsb => continue,
-                            else => return d.unexpected(first),
+                            else => return d.unexpected(try d.next()),
                         }
 
                         comptime unreachable;
@@ -786,10 +781,12 @@ inline fn deserializeDict(
             else => return d.unexpected(field_token),
         }
 
-        const name = blk: {
+        const has_escapes = field_token.tag == .bytes_escapes_or_invalid;
+        const name = if (has_escapes) try d.parseBytes([]const u8, field_token) else blk: {
             const raw = field_token.loc.slice(d.src);
             break :blk raw[1 .. raw.len - 1];
         };
+        defer if (has_escapes) d.gpa.free(name);
 
         inline for (info.field_names, info.field_types, 0..) |f_name, f_type, idx| {
             // skip fields
@@ -815,7 +812,7 @@ inline fn deserializeDict(
                 const has_comma = d.peek() == .comma;
                 if (has_comma) _ = try d.next();
                 field_token = try d.next();
-                if (!has_comma and field_token.tag == .identifier) {
+                if (!has_comma and field_token.tag != .rb) {
                     return d.unexpected(field_token);
                 }
                 continue :outer;
@@ -1624,4 +1621,111 @@ test "invalid escapes in dict key" {
         case,
         error.InvalidEscapeSequence,
     )});
+}
+
+test "empty struct" {
+    const Vector = struct { x: f32 = 1, z: ?f32 = null };
+    const Action = union(enum) { move: Vector };
+    const Case = struct {
+        a: Vector = .{},
+        b: Action = .{ .move = .{} },
+        c: []const Vector = &.{},
+        d: root.Dictionary(Vector) = .empty,
+        e: root.Dictionary(Vector) = .empty,
+        f: struct { required: ?u32 } = .{ .required = null },
+    };
+
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var meta: Meta = .init;
+    const result = try deserializeLeaky(
+        Case,
+        arena,
+        \\.a = .{},
+        \\.b = .move(.{}),
+        \\.c = [.{}, .{ .x = 2 }, .{}],
+        \\.d = { "k": .{} },
+        \\.e = .{},
+    ,
+        &meta,
+        .{},
+    );
+    try std.testing.expectEqual(Vector{}, result.a);
+    try std.testing.expectEqual(Vector{}, result.b.move);
+    try std.testing.expectEqualSlices(Vector, &.{ .{}, .{ .x = 2 }, .{} }, result.c);
+    try std.testing.expectEqual(Vector{}, result.d.fields.get("k").?);
+    try std.testing.expectEqual(0, result.e.fields.count());
+    _ = try deserializeLeaky(Vector, arena, ".{}", &meta, .{});
+    _ = try deserializeLeaky(*root.Dynamic, arena, ".a = .{}", &meta, .{});
+
+    const errors: []const struct { [:0]const u8, Error } = &.{
+        .{ ".f = .{}", error.MissingField },
+        .{ ".a = .{,}", error.UnexpectedToken },
+        .{ ".a = .{", error.UnexpectedToken },
+        .{ ".a = .{]", error.UnexpectedToken },
+    };
+    for (errors) |case| try std.testing.expectError(
+        case[1],
+        deserializeLeaky(Case, arena, case[0], &meta, .{}),
+    );
+}
+
+test "escapes in dict key" {
+    const Case = struct { a: u32, b: u32 };
+    var meta: Meta = .init;
+    try std.testing.expectEqual(Case{ .a = 1, .b = 2 }, try deserializeLeaky(
+        Case,
+        std.testing.allocator,
+        \\{ "\x61": 1, "\u0062": 2 }
+    ,
+        &meta,
+        .{},
+    ));
+    try std.testing.expectError(error.DuplicateField, deserializeLeaky(
+        Case,
+        std.testing.allocator,
+        \\{ "a": 1, "\x61": 2 }
+    ,
+        &meta,
+        .{},
+    ));
+}
+
+test "missing commas" {
+    const Struct = struct { a: u32, b: u32 };
+    const Dictionary = root.Dictionary(u32);
+
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const cases: []const struct { [:0]const u8, []const u8 } = &.{
+        .{ ".a = 1 .b = 2", ".b" },
+        .{ ".{ .a = 1 .b = 2 }", ".b" },
+        .{ "{ \"a\": 1 \"b\": 2 }", "\"b\"" },
+    };
+    inline for (.{ Struct, Dictionary, root.Dynamic }) |T| for (cases) |case| {
+        errdefer std.debug.print("{s} {s}\n", .{ @typeName(T), case[0] });
+        var meta: Meta = .init;
+        try std.testing.expectError(
+            error.UnexpectedToken,
+            deserializeLeaky(T, arena, case[0], &meta, .{}),
+        );
+        try std.testing.expectEqualStrings(case[1], meta.error_loc.slice(case[0]));
+    };
+}
+
+test "missing comma in array" {
+    const case = "[1, 2 3]";
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    var meta: Meta = .init;
+    try std.testing.expectError(
+        error.UnexpectedToken,
+        deserializeLeaky([]const u32, arena_state.allocator(), case, &meta, .{}),
+    );
+    try std.testing.expectEqualStrings("3", meta.error_loc.slice(case));
 }
