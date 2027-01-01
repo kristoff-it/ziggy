@@ -383,7 +383,13 @@ pub fn next(t: *Tokenizer, src: [:0]const u8, skip_comments: bool) Token {
                 return tok;
             },
 
-            0x1...'\t' - 1, '\n' + 1...0x1f => {
+            0x1...'\t' - 1, '\n' + 1...0x1f => |c| {
+                if (c == '\r' and src[t.idx + 1] == '\n') {
+                    t.idx += 1;
+                    tok.loc.start += 1;
+                    continue :state .start;
+                }
+
                 t.idx += 1;
                 tok.tag = .invalid_control;
                 tok.loc.end = t.idx;
@@ -993,7 +999,12 @@ pub fn next(t: *Tokenizer, src: [:0]const u8, skip_comments: bool) Token {
                 }
             },
             // All control bytes except [\t\n].
-            0x1...'\t' - 1, '\n' + 1...0x1f => {
+            0x1...'\t' - 1, '\n' + 1...0x1f => |c| {
+                if (c == '\r' and src[t.idx + 1] == '\n') {
+                    t.idx += 1;
+                    continue :state .bytes_line_end;
+                }
+
                 if (t.first_invalid.start == 0) {
                     t.first_invalid = .{
                         .start = t.idx,
@@ -1009,7 +1020,7 @@ pub fn next(t: *Tokenizer, src: [:0]const u8, skip_comments: bool) Token {
                     .bytes_line
                 else
                     .bytes_line_invalid;
-                tok.loc.end = t.idx;
+                tok.loc.end = lineEnd(src, t.idx);
                 t.lines += 1;
                 t.idx += 1;
                 return tok;
@@ -1057,11 +1068,18 @@ pub fn next(t: *Tokenizer, src: [:0]const u8, skip_comments: bool) Token {
                 return tok;
             },
             // All control bytes except [\t\n].
-            0x1...'\t' - 1, '\n' + 1...0x1f => continue :state .comment_invalid_control,
+            0x1...'\t' - 1, '\n' + 1...0x1f => |c| {
+                if (c == '\r' and src[t.idx + 1] == '\n') {
+                    t.idx += 1;
+                    continue :state .comment_end;
+                }
+
+                continue :state .comment_invalid_control;
+            },
             '\n' => {
                 t.lines += 1;
                 if (!skip_comments or t.first_invalid.start != 0) {
-                    tok.loc.end = t.idx;
+                    tok.loc.end = lineEnd(src, t.idx);
                     tok.tag = .comment_line;
                     t.idx += 1;
                     return tok;
@@ -1113,6 +1131,12 @@ fn skipUtf8(t: *Tokenizer, src: [:0]const u8) void {
     {
         t.first_invalid = .{ .start = start, .end = t.idx };
     }
+}
+
+/// Returns the end of the line that is terminated by the newline at `idx`,
+/// which might be a Windows one.
+fn lineEnd(src: [:0]const u8, idx: u32) u32 {
+    return if (src[idx - 1] == '\r') idx - 1 else idx;
 }
 
 fn evenSlashes(str: []const u8) bool {
@@ -1446,6 +1470,41 @@ test "incomplete utf8 sequences" {
         try std.testing.expectEqualStrings(seq, t.first_invalid.slice(src));
         try std.testing.expectEqual(.eof, t.next(src, true).tag);
     };
+}
+
+test "windows line endings" {
+    const src = ".a =\r\n\\\\x\r\n\\\\\r\n, // c\r\n//\r\n";
+
+    for ([_]bool{ false, true }) |skip_comments| {
+        var t: Tokenizer = .init(.none);
+        for ([_]struct { Token.Tag, []const u8 }{
+            .{ .identifier, ".a" },
+            .{ .eql, "=" },
+            .{ .bytes_line, "\\\\x" },
+            .{ .bytes_line, "\\\\" },
+            .{ .comma, "," },
+            .{ .comment_line, "// c" },
+            .{ .comment_line, "//" },
+            .{ .eof, "" },
+        }) |expected| {
+            if (skip_comments and expected[0] == .comment_line) continue;
+            const tok = t.next(src, skip_comments);
+            try std.testing.expectEqual(expected[0], tok.tag);
+            try std.testing.expectEqualStrings(expected[1], tok.loc.slice(src));
+        }
+        try std.testing.expectEqual(5, t.lines);
+    }
+}
+
+test "carriage return without a newline" {
+    for ([_][:0]const u8{ "\r", "\r.a", "\r\r\n", "// c\r", "// c\r\r\n" }) |src| {
+        var t: Tokenizer = .init(.none);
+        try std.testing.expectEqual(.invalid_control, t.next(src, true).tag);
+    }
+    for ([_][:0]const u8{ "\\\\x\r", "\\\\x\r\r\n" }) |src| {
+        var t: Tokenizer = .init(.none);
+        try std.testing.expectEqual(.bytes_line_invalid, t.next(src, true).tag);
+    }
 }
 
 test "invalid control byte in a comment" {

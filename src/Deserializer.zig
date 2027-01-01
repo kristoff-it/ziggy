@@ -1672,3 +1672,32 @@ test "incomplete utf8 sequences" {
         );
     }
 }
+
+test "windows line endings" {
+    const case =
+        \\// comment
+        \\.a =
+        \\    \\one
+        \\    \\
+        \\    \\two
+        \\,
+        \\.b = .{
+        \\    .c = 1, // comment
+        \\},
+        \\
+    ;
+    const Case = struct { a: []const u8, b: struct { c: u32 } };
+
+    const gpa = std.testing.allocator;
+    const crlf = try std.mem.replaceOwned(u8, gpa, case, "\n", "\r\n");
+    defer gpa.free(crlf);
+    for ([_][]const u8{ case, crlf }) |bytes| {
+        const src = try gpa.dupeSentinel(u8, bytes, 0);
+        defer gpa.free(src);
+        var meta: Meta = .init;
+        const result = try deserialize(Case, gpa, src, &meta, .{});
+        defer result.deinit();
+        try std.testing.expectEqualStrings("one\n\ntwo", result.value.a);
+        try std.testing.expectEqual(1, result.value.b.c);
+    }
+}

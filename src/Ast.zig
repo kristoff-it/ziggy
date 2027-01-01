@@ -1795,3 +1795,44 @@ test "invalid control bytes outside strings" {
         try std.testing.expectEqual(case[1], ast.has_syntax_errors);
     }
 }
+
+test "windows line endings" {
+    const case =
+        \\// comment
+        \\.a =
+        \\    \\one
+        \\    \\two
+        \\,
+        \\.b = .{
+        \\    // comment
+        \\    .c = 1, // comment
+        \\},
+        \\
+    ;
+    const gpa = std.testing.allocator;
+    const crlf = try std.mem.replaceOwned(u8, gpa, case, "\n", "\r\n");
+    defer gpa.free(crlf);
+
+    var formatted: [2][]const u8 = undefined;
+    for ([_][]const u8{ case, crlf }, &formatted) |bytes, *out| {
+        const src = try gpa.dupeSentinel(u8, bytes, 0);
+        defer gpa.free(src);
+        const ast = try Ast.init(gpa, src, .{});
+        defer ast.deinit(gpa);
+        try std.testing.expectEqual(0, ast.errors.len);
+        out.* = try std.fmt.allocPrint(gpa, "{f}", .{ast.fmt(src, .plain)});
+    }
+    defer for (formatted) |out| gpa.free(out);
+    try std.testing.expectEqualStrings(formatted[0], formatted[1]);
+}
+
+test "windows line endings - front matter" {
+    const src = "---\r\n.a = 1,\r\n---\r\nbody\r\n";
+
+    const ast = try Ast.init(std.testing.allocator, src, .{ .delimiter = .{ .dashes = 3 } });
+    defer ast.deinit(std.testing.allocator);
+    try std.testing.expectEqual(0, ast.errors.len);
+    // what follows the document is not changed
+    const body = src[ast.nodes[0].loc.end..];
+    try std.testing.expectEqualStrings("---\r\nbody\r\n", body);
+}
