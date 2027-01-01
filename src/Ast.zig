@@ -26,6 +26,7 @@ pub const Error = struct {
         invalid_control,
         invalid_utf8,
         wrong_field_style,
+        invalid_field_name,
         wrong_field_separator: FieldKind,
         missing_value,
         pub fn format(t: @This(), w: *Writer) !void {
@@ -50,6 +51,9 @@ pub const Error = struct {
                 },
                 .wrong_field_style => {
                     try w.writeAll("wrong field style: use fmt to correct automatically");
+                },
+                .invalid_field_name => {
+                    try w.writeAll("invalid struct field name: a dict starts with '{', not '.{'");
                 },
                 .missing_value => {
                     try w.writeAll("missing following value");
@@ -365,8 +369,13 @@ const Parser = struct {
                 };
 
                 if (style_mismatch) {
+                    // fmt can only remove the quotes around an identifier
+                    const can_fix = p.cur().tag == .dict_field or blk: {
+                        const quoted = p.tok.loc.slice(p.src);
+                        break :blk isIdentifier(quoted[1 .. quoted.len - 1]);
+                    };
                     try p.err(.{
-                        .tag = .wrong_field_style,
+                        .tag = if (can_fix) .wrong_field_style else .invalid_field_name,
                         .main_location = p.tok.loc,
                     });
 
@@ -469,8 +478,8 @@ const Parser = struct {
                 // missing commas are handled by the container
                 p.cur().loc.end = if (p.tok.tag == .comma)
                     p.tok.loc.end
-                else if (p.prev_loc.end < p.tok.loc.start)
-                    p.tok.loc.end
+                else if (p.prev_loc.end < p.cur().loc.start)
+                    p.tok.loc.end // missing value
                 else
                     p.prev_loc.end;
 
@@ -780,6 +789,7 @@ const Parser = struct {
             .unexpected_token,
             .missing_token,
             .missing_value,
+            .invalid_field_name,
             => p.has_syntax_errors = true,
         }
         try p.errors.append(p.gpa, e);
@@ -968,7 +978,8 @@ fn renderComments(
     while (tok.tag == .comment_line) : (tok = t.next(src, false)) {
         if (first) {
             if (!at_newline.*) {
-                if (t.lines > 1) {
+                const space = src[last_end..tok.loc.start];
+                if (std.mem.findScalar(u8, space, '\n') != null) {
                     try w.writeAll("\n");
                     try w.splatByteAll(' ', indent * 4);
                 } else try w.writeAll(" ");
@@ -983,6 +994,13 @@ fn renderComments(
         try w.writeAll("\n");
     }
     at_newline.* |= !first;
+}
+
+/// True if the tokenizer reads '.' followed by `name` as an identifier.
+fn isIdentifier(name: []const u8) bool {
+    if (name.len == 0 or std.ascii.isDigit(name[0])) return false;
+    for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
+    return true;
 }
 
 const Fixup = struct { err: Error, idx: u32 };
@@ -1238,7 +1256,7 @@ pub fn render(ast: Ast, src: [:0]const u8, mode: root.RenderMode, w: *Writer) Wr
     var indent: u32 = 0;
     var array_start = false;
     var at_newline = true;
-    try renderComments(&at_newline, indent, 0, src, &r, w);
+    try renderComments(&at_newline, indent, ast.nodes[0].loc.start, src, &r, w);
     while (true) {
         const ev = it.next();
         switch (ev) {
@@ -1498,7 +1516,7 @@ pub fn render(ast: Ast, src: [:0]const u8, mode: root.RenderMode, w: *Writer) Wr
                 },
             },
             .done => {
-                try w.writeAll("\n");
+                if (!at_newline) try w.writeAll("\n");
                 if (ast.delimiter != .none) {
                     try w.writeAll(src[ast.nodes[0].loc.end..]);
                 }
@@ -1570,6 +1588,14 @@ test "array - basic" {
     const ast = try Ast.init(std.testing.allocator, case, .{});
     defer ast.deinit(std.testing.allocator);
     try std.testing.expectFmt(case, "{f}", .{ast.fmt(case, .plain)});
+}
+
+test "array - space before bracket" {
+    const case = "[[1, 2 ], [ 3\n]]";
+
+    const ast = try Ast.init(std.testing.allocator, case, .{});
+    defer ast.deinit(std.testing.allocator);
+    try std.testing.expectFmt("[[1, 2], [3]]\n", "{f}", .{ast.fmt(case, .plain)});
 }
 
 test "braceless struct - basic" {
@@ -1726,4 +1752,81 @@ test "syntax error" {
     const ast = try Ast.init(std.testing.allocator, case, .{});
     defer ast.deinit(std.testing.allocator);
     try std.testing.expectFmt(case, "{f}", .{ast.fmt(case, .plain)});
+}
+
+test "fmt - newline at the end" {
+    const cases: []const struct { [:0]const u8, []const u8 } = &.{
+        .{ "", "" },
+        .{ "\n\n", "" },
+        .{ "1", "1\n" },
+        .{ "1\n\n", "1\n" },
+        .{ "// c", "// c\n" },
+        .{ "1 // c\n", "1 // c\n" },
+        .{ ".a = 1,\n", ".a = 1,\n" },
+    };
+    for (cases) |case| {
+        const ast = try Ast.init(std.testing.allocator, case[0], .{});
+        defer ast.deinit(std.testing.allocator);
+        try std.testing.expectFmt(case[1], "{f}", .{ast.fmt(case[0], .plain)});
+    }
+}
+
+test "fmt - last comment without a newline" {
+    const cases: []const []const u8 = &.{
+        ".a = 1,\n// end\n",
+        ".a = 1, // end\n",
+        "1\n// end\n",
+        "1 // end\n",
+        ".a = .{\n    .b = 1,\n    // end\n}\n",
+        ".a = [\n    1, // one\n    // end\n]\n",
+    };
+    const gpa = std.testing.allocator;
+    for (cases) |case| for ([_]usize{ 0, 1 }) |cut| {
+        const src = try gpa.dupeSentinel(u8, case[0 .. case.len - cut], 0);
+        defer gpa.free(src);
+        const ast = try Ast.init(gpa, src, .{});
+        defer ast.deinit(gpa);
+        try std.testing.expectFmt(case, "{f}", .{ast.fmt(src, .plain)});
+    };
+}
+
+test "fmt - quoted struct fields" {
+    const gpa = std.testing.allocator;
+
+    const fixed: [:0]const u8 = ".{ \"a\": 1, \"_b2\": 2 }";
+    const ast = try Ast.init(gpa, fixed, .{});
+    defer ast.deinit(gpa);
+    try std.testing.expectFmt(
+        ".{\n    .a = 1,\n    ._b2 = 2,\n}\n",
+        "{f}",
+        .{ast.fmt(fixed, .plain)},
+    );
+
+    const invalid: []const [:0]const u8 = &.{
+        \\.{ "a b": 1, "b": 2 }
+        ,
+        \\.{ "b": 1, "a-b": 2 }
+        ,
+        \\.{ "0": 1 }
+        ,
+        \\.{ "a//b": 1 }
+        ,
+        \\.{ "a\nb": 1 }
+        ,
+        \\.{ "": 1 }
+        ,
+    };
+    for (invalid) |case| {
+        errdefer std.debug.print("{s}\n", .{case});
+        const invalid_ast = try Ast.init(gpa, case, .{});
+        defer invalid_ast.deinit(gpa);
+        try std.testing.expect(invalid_ast.has_syntax_errors);
+        var count: usize = 0;
+        for (invalid_ast.errors) |err| switch (err.tag) {
+            .invalid_field_name => count += 1,
+            .wrong_field_style => {},
+            else => return error.UnexpectedError,
+        };
+        try std.testing.expectEqual(1, count);
+    }
 }
