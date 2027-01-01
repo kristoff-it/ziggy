@@ -1,6 +1,5 @@
 const std = @import("std");
 const zon = @import("build.zig.zon");
-const afl = @import("afl_kit");
 
 /// The full Ziggy parsing functionality is available at build time.
 pub const ziggy = @import("src/root.zig");
@@ -34,17 +33,19 @@ pub fn addTypeCheckStep(
     /// Path to the schema file
     schema_path: std.Build.LazyPath,
 ) *std.Build.Step {
-    const ziggy_dep = project.dependencyFromBuildZig(@This(), .{
-        .target = target,
-        .optimize = optimize,
-    });
-    const ziggy_b = ziggy_dep.builder;
+    // Must be the same module that the types import, otherwise the source files
+    // of Ziggy would belong to two modules.
+    const ziggy_mod = types.import_table.get("ziggy") orelse
+        project.dependencyFromBuildZig(@This(), .{
+            .target = target,
+            .optimize = optimize,
+        }).module("ziggy");
     return &addTypeCheckStepInternal(
         project,
         target,
         optimize,
-        ziggy_b.path("build/type-checker.zig"),
-        ziggy_dep.module("ziggy"),
+        ziggy_mod.owner.path("build/type-checker.zig"),
+        ziggy_mod,
         types,
         schema_path,
         false,
@@ -64,6 +65,11 @@ pub fn build(b: *std.Build) !void {
         "version",
         "Override the version of Ziggy.",
     ) orelse zon.version;
+    const tools = b.option(
+        bool,
+        "tools",
+        "Set up the Ziggy CLI tool and its steps. Programs that only need the library can disable this to fetch fewer dependencies.",
+    ) orelse true;
 
     const options = b.addOptions();
     options.addOption([]const u8, "version", version);
@@ -76,6 +82,9 @@ pub fn build(b: *std.Build) !void {
     const ansi_term = b.dependency("ansi_term", .{});
     const ansi_mod = ansi_term.module("ansi_term");
     ziggy_mod.addImport("ansi_term", ansi_mod);
+
+    // everything below is not needed to use Ziggy as a library
+    if (!tools) return;
 
     const folders = b.dependency("known_folders", .{}).module("known-folders");
     const lsp = b.dependency("lsp_kit", .{}).module("lsp");
@@ -551,6 +560,7 @@ pub fn setupFuzzStep(
     if (!(b.option(bool, "fuzz", "enable fuzzing") orelse false)) {
         return;
     }
+    const afl = b.lazyImport(@This(), "afl_kit") orelse return;
 
     const afl_obj = b.addObject(.{
         .name = "fuzz",
