@@ -573,7 +573,7 @@ pub fn next(t: *Tokenizer, src: [:0]const u8, skip_comments: bool) Token {
             },
             '(' => {
                 t.idx += 1;
-                tok.tag = .union_case;
+                tok.tag = if (t.idx - tok.loc.start == 2) .invalid else .union_case;
                 tok.loc.end = t.idx;
                 return tok;
             },
@@ -1460,4 +1460,9 @@ test "invalid control byte in a comment" {
             try std.testing.expectEqual(.eof, t.next(src, skip_comments).tag);
         }
     }
+}
+
+test "union cases without a name" {
+    try testCase(".(1)", &.{ .invalid, .integer_dec, .rp }, false, .none);
+    try testCase(".a(1)", &.{ .union_case, .integer_dec, .rp }, false, .none);
 }
