@@ -32,6 +32,7 @@ pub const Token = struct {
         opt_dict_sigil,
         opt_bytes_kw,
         opt_bool_kw,
+        opt_any_kw,
         opt_identifier,
         lb,
         rb,
@@ -44,6 +45,7 @@ pub const Token = struct {
         pub fn isExpr(t: Token.Tag) bool {
             return switch (t) {
                 .any_kw,
+                .opt_any_kw,
                 .bool_kw,
                 .opt_bool_kw,
                 .int_kw,
@@ -89,6 +91,7 @@ pub const Token = struct {
                 .opt_dict_sigil => "?{:}",
                 .opt_bytes_kw => "?bytes",
                 .opt_bool_kw => "?bool",
+                .opt_any_kw => "?any",
                 .opt_identifier => "(optional identifier)",
                 .eof => "EOF",
             };
@@ -310,7 +313,7 @@ pub fn next(t: *Tokenizer, src: [:0]const u8) Token {
                 } else if (std.mem.eql(u8, slice, "?union")) {
                     tok.tag = .invalid;
                 } else if (std.mem.eql(u8, slice, "?any")) {
-                    tok.tag = .invalid;
+                    tok.tag = .opt_any_kw;
                 } else {
                     tok.tag = .opt_identifier;
                 }
@@ -489,6 +492,23 @@ test "more" {
     }
     try std.testing.expectEqual(t.next(case).tag, .eof);
 }
+
+test "optionals" {
+    const case = "?any ?anyway ?bool ?int ?float ?bytes ?[]?any ?{:}any ?struct ?union ??any";
+
+    const expected: []const Token.Tag = &.{
+        .opt_any_kw,      .opt_identifier, .opt_bool_kw,
+        .opt_int_kw,      .opt_float_kw,   .opt_bytes_kw,
+        .opt_slice_sigil, .opt_any_kw,     .opt_dict_sigil,
+        .any_kw,          .invalid,        .invalid,
+        .invalid,         .opt_any_kw,
+    };
+
+    var t: Tokenizer = .init;
+    for (expected) |e| try std.testing.expectEqual(e, t.next(case).tag);
+    try std.testing.expectEqual(.eof, t.next(case).tag);
+}
+
 test "sigil errors" {
     const case =
         \\[{:}

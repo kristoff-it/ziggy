@@ -477,6 +477,11 @@ fn validateFieldExpr(
             );
         },
 
+        .opt_any_kw => if (field_info == .optional) {
+            if (ziggy.getOptions(field_info.optional.child)) |opts| {
+                if (opts.roles == .any) return;
+            }
+        },
         .any_kw => {
             // only a .container == .any type can (de)serialize this meta-type
             // and we checked above, making this an unconditional mismatch
