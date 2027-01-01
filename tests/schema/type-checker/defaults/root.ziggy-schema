@@ -1,0 +1,31 @@
+$ = Root
+
+struct Root {
+    f_missing: int = 1,
+    f_int: int = 0x10,
+    f_opt: ?int = 5,
+    f_null: ?int = null,
+    f_float: float = 0.1,
+    f_nan: float = nan,
+    f_bool: bool = true,
+    f_bytes: bytes = "a\n\u0041",
+    f_enum: Kind = .big,
+    f_size: Size = .small,
+    f_union: Kind = .custom(.max(3)),
+    f_any: any = .foo(42),
+    f_big: int = 18446744073709551615,
+
+    union Kind {
+        big,
+        custom: Limit,
+    }
+
+    union Size {
+        small,
+        big,
+    }
+
+    union Limit {
+        max: ?int,
+    }
+}

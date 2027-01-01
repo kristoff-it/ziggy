@@ -1,0 +1,12 @@
+root.RootErr.f_missing: schema default requires this Zig struct field to have a default value
+root.RootErr.f_int: has a default value that differs from the schema default '0x10'
+root.RootErr.f_opt: has a default value that differs from the schema default '5'
+root.RootErr.f_null: has a default value that differs from the schema default 'null'
+root.RootErr.f_float: has a default value that differs from the schema default '0.1'
+root.RootErr.f_nan: has a default value that differs from the schema default 'nan'
+root.RootErr.f_bool: has a default value that differs from the schema default 'true'
+root.RootErr.f_bytes: has a default value that differs from the schema default '"a\n\u0041"'
+root.RootErr.f_enum: has a default value that differs from the schema default '.big'
+root.RootErr.f_size: has a default value that differs from the schema default '.small'
+root.RootErr.f_union: has a default value that differs from the schema default '.custom(.max(3))'
+root.RootErr.f_any: has a default value that differs from the schema default '.foo(42)'

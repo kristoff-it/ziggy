@@ -5,6 +5,9 @@ const ziggy = @import("ziggy");
 const test_mode = @import("test_mode");
 const types = @import("types");
 
+// Don't show debug logs from Ziggy when building a user's project.
+pub const std_options: std.Options = .{ .log_level = .err };
+
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const arena = init.arena.allocator();
@@ -243,8 +246,24 @@ fn validateZigContainer(
                                             \\schema type '{s}' (dictionary) requires this Zig struct field to have a default value
                                         , .{expr_src});
                                     },
-                                    else => {},
+                                    else => if (ast.fieldDefault(field.idx) != null and f_attrs.default_value_ptr == null) {
+                                        err.report(T, f_name,
+                                            \\schema default requires this Zig struct field to have a default value
+                                        , .{});
+                                    },
                                 }
+
+                                // If both have a default value, it must be the same
+                                // or omitting the field from a document would mean
+                                // different things.
+                                if (f_attrs.default_value_ptr) |ptr| if (ast.fieldDefault(field.idx)) |loc| {
+                                    const value: *const f_type = @ptrCast(@alignCast(ptr));
+                                    if (!matchesDefault(arena, loc.slice(schema_src), value.*)) {
+                                        err.report(T, f_name,
+                                            \\has a default value that differs from the schema default '{s}'
+                                        , .{loc.slice(schema_src)});
+                                    }
+                                };
                             }
 
                             validateFieldExpr(
@@ -286,6 +305,66 @@ fn validateZigContainer(
             }
         },
     }
+}
+
+fn matchesDefault(arena: Allocator, default_src: []const u8, value: anytype) bool {
+    const src = arena.dupeSentinel(u8, default_src, 0) catch @panic("oom");
+    var meta: ziggy.Deserializer.Meta = .init;
+    const default = ziggy.deserializeLeaky(ziggy.Dynamic, arena, src, &meta, .{}) catch |e| switch (e) {
+        error.OutOfMemory => @panic("oom"),
+        else => return true, // an integer that doesn't fit in ziggy.Dynamic
+    };
+    return matchesValue(arena, default, value);
+}
+
+fn matchesValue(arena: Allocator, default: ziggy.Dynamic, value: anytype) bool {
+    const F = @TypeOf(value);
+    if (F == ziggy.Dynamic) {
+        var a: Io.Writer.Allocating = .init(arena);
+        var b: Io.Writer.Allocating = .init(arena);
+        ziggy.serialize(default, .{}, &a.writer) catch @panic("oom");
+        ziggy.serialize(value, .{}, &b.writer) catch @panic("oom");
+        return std.mem.eql(u8, a.written(), b.written());
+    }
+    // We can't tell how types that customize (de)serialization map to Ziggy.
+    if (ziggy.getOptions(F) != null) return true;
+
+    switch (@typeInfo(F)) {
+        .optional => return if (value) |v|
+            default != .null and matchesValue(arena, default, v)
+        else
+            default == .null,
+        // an optional schema field can be non-optional in Zig
+        else => if (default == .null) return true,
+    }
+
+    return switch (@typeInfo(F)) {
+        .bool => default == .bool and default.bool == value,
+        .int => default == .integer and default.integer == value,
+        .float => blk: {
+            const expected: F = switch (default) {
+                .integer => |i| @floatFromInt(i),
+                .float => |f| @floatCast(f),
+                else => break :blk false,
+            };
+            break :blk expected == value or (std.math.isNan(expected) and std.math.isNan(value));
+        },
+        .pointer => |info| if (info.size == .slice and info.child == u8)
+            default == .bytes and std.mem.eql(u8, default.bytes, value)
+        else
+            true,
+        .@"enum" => default == .@"enum" and std.meta.stringToEnum(F, default.@"enum") == value,
+        .@"union" => |info| if (info.tag_type == null) true else switch (value) {
+            inline else => |payload, tag| switch (default) {
+                .@"enum" => |name| std.mem.eql(u8, name, @tagName(tag)),
+                .@"union" => |un| std.mem.eql(u8, un.tag, @tagName(tag)) and
+                    matchesValue(arena, un.value.*, payload),
+                else => false,
+            },
+        },
+        // other types are not compatible with Ziggy scalars or unions
+        else => true,
+    };
 }
 
 fn validateFieldExpr(
