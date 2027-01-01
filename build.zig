@@ -65,6 +65,11 @@ pub fn build(b: *std.Build) !void {
         "version",
         "Override the version of Ziggy.",
     ) orelse zon.version;
+    const tools = b.option(
+        bool,
+        "tools",
+        "Set up the Ziggy CLI tool and its steps. Programs that only need the library can disable this to fetch fewer dependencies.",
+    ) orelse true;
 
     const options = b.addOptions();
     options.addOption([]const u8, "version", version);
@@ -77,6 +82,9 @@ pub fn build(b: *std.Build) !void {
     const ansi_term = b.dependency("ansi_term", .{});
     const ansi_mod = ansi_term.module("ansi_term");
     ziggy_mod.addImport("ansi_term", ansi_mod);
+
+    // everything below is not needed to use Ziggy as a library
+    if (!tools) return;
 
     const folders = b.dependency("known_folders", .{}).module("known-folders");
     const lsp = b.dependency("lsp_kit", .{}).module("lsp");
