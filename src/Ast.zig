@@ -1239,7 +1239,7 @@ pub fn render(ast: Ast, src: [:0]const u8, mode: root.RenderMode, w: *Writer) Wr
     var indent: u32 = 0;
     var array_start = false;
     var at_newline = true;
-    try renderComments(&at_newline, indent, 0, src, &r, w);
+    try renderComments(&at_newline, indent, ast.nodes[0].loc.start, src, &r, w);
     while (true) {
         const ev = it.next();
         switch (ev) {

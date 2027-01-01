@@ -406,6 +406,9 @@ pub fn setupTestStep(
             .{ "--stdin-schema", "$ = int\n", "$ = int\n" },
             .{ "--stdin-supermd", "---\n.a = 1,\n---\nbody\n", "---\n.a = 1,\n---\nbody\n" },
             .{ "--stdin-supermd", "---\n.a = 1,\n---\nbody", "---\n.a = 1,\n---\nbody" },
+            .{ "--stdin-supermd", "---\n// c\n.a = 1,\n---\n", "---\n// c\n.a = 1,\n---\n" },
+            .{ "--stdin-supermd", "---\n// c\n---\n", "---\n// c\n---\n" },
+            .{ "--stdin-supermd", "---\n---\n", "---\n---\n" },
         };
         for (cases) |case| {
             const flag, const input, const output = case;
