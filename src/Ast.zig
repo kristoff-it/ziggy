@@ -709,6 +709,8 @@ const Parser = struct {
         retry: switch (p.tok.tag) {
             else => {},
             .invalid_control => {
+                // unlike in strings, we can't keep the byte when formatting
+                p.has_syntax_errors = true;
                 try p.err(.{ .tag = .invalid_control, .main_location = p.tok.loc });
                 p.tok = p.tokenizer.next(p.src, true);
                 continue :retry p.tok.tag;
@@ -723,6 +725,10 @@ const Parser = struct {
                         },
                         .main_location = p.tokenizer.first_invalid,
                     });
+                }
+                if (p.tok.tag == .comment_line) {
+                    p.tok = p.tokenizer.next(p.src, true);
+                    continue :retry p.tok.tag;
                 }
             },
         }
@@ -739,7 +745,7 @@ const Parser = struct {
 
     fn peek(p: *Parser) Token.Tag {
         var t = p.tokenizer;
-        return t.next(p.src, true).tag;
+        return nextSkipInvalid(&t, p.src).tag;
     }
 
     fn addChild(p: *Parser, tag: Node.Tag) !void {
@@ -983,6 +989,17 @@ fn renderComments(
         try w.writeAll("\n");
     }
     at_newline.* |= !first;
+}
+
+/// Skips comments, also those with invalid bytes, and invalid control bytes.
+fn nextSkipInvalid(t: *Tokenizer, src: [:0]const u8) Token {
+    while (true) {
+        const tok = t.next(src, true);
+        switch (tok.tag) {
+            .comment_line, .invalid_control => {},
+            else => return tok,
+        }
+    }
 }
 
 const Fixup = struct { err: Error, idx: u32 };
@@ -1298,7 +1315,7 @@ pub fn render(ast: Ast, src: [:0]const u8, mode: root.RenderMode, w: *Writer) Wr
                         }
 
                         const field_name = t.next(src, true);
-                        const field_separator = t.next(src, true);
+                        const field_separator = nextSkipInvalid(&t, src);
                         if (fixupApplies(next_fixup, field_name.loc.start)) {
                             assert(switch (parent_tag) {
                                 .braceless_struct,
@@ -1726,4 +1743,96 @@ test "syntax error" {
     const ast = try Ast.init(std.testing.allocator, case, .{});
     defer ast.deinit(std.testing.allocator);
     try std.testing.expectFmt(case, "{f}", .{ast.fmt(case, .plain)});
+}
+
+test "only invalid strings are reported" {
+    const case = ".a = \"\x01\",\n.b = \\\\ok\n,\n.c = \\\\ok\n,\n";
+
+    const ast = try Ast.init(std.testing.allocator, case, .{});
+    defer ast.deinit(std.testing.allocator);
+    try std.testing.expectEqual(1, ast.errors.len);
+    try std.testing.expect(ast.errors[0].tag == .invalid_control);
+    try std.testing.expectEqualStrings("\x01", ast.errors[0].main_location.slice(case));
+}
+
+test "invalid utf8 in comments" {
+    const case = "// a\xc3\n.a // b\xe2\x82\n= 1, // c\xf0\n.b = 2,\n";
+
+    const ast = try Ast.init(std.testing.allocator, case, .{});
+    defer ast.deinit(std.testing.allocator);
+    try std.testing.expectEqual(3, ast.errors.len);
+    for (ast.errors, [_][]const u8{ "\xc3", "\xe2\x82", "\xf0" }) |err, bytes| {
+        try std.testing.expect(err.tag == .invalid_utf8);
+        try std.testing.expectEqualStrings(bytes, err.main_location.slice(case));
+    }
+    try std.testing.expect(!ast.has_syntax_errors);
+    try std.testing.expectFmt(
+        "// a\xc3\n.a // b\xe2\x82\n = 1, // c\xf0\n.b = 2,\n",
+        "{f}",
+        .{ast.fmt(case, .plain)},
+    );
+}
+
+test "invalid control bytes outside strings" {
+    const cases: []const struct { [:0]const u8, bool } = &.{
+        .{ ".a\x01 = 1", true },
+        .{ "\x01.a = 1,", true },
+        .{ ".a = 1,\x01", true },
+        .{ ".a = [1, \x002]", true },
+        .{ ".a = 1, // \x01", true },
+        .{ ".a = 1, // \x00", true },
+        .{ "// \x01 more \x01\n.a = 1,", true },
+        .{ ".a = \"\x01\"", false },
+        .{ ".a = \\\\\x01", false },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case[0]});
+        const ast = try Ast.init(std.testing.allocator, case[0], .{});
+        defer ast.deinit(std.testing.allocator);
+        try std.testing.expectEqual(1, ast.errors.len);
+        try std.testing.expect(ast.errors[0].tag == .invalid_control);
+        try std.testing.expect(ast.errors[0].main_location.slice(case[0])[0] <= 1);
+        try std.testing.expectEqual(case[1], ast.has_syntax_errors);
+    }
+}
+
+test "windows line endings" {
+    const case =
+        \\// comment
+        \\.a =
+        \\    \\one
+        \\    \\two
+        \\,
+        \\.b = .{
+        \\    // comment
+        \\    .c = 1, // comment
+        \\},
+        \\
+    ;
+    const gpa = std.testing.allocator;
+    const crlf = try std.mem.replaceOwned(u8, gpa, case, "\n", "\r\n");
+    defer gpa.free(crlf);
+
+    var formatted: [2][]const u8 = undefined;
+    for ([_][]const u8{ case, crlf }, &formatted) |bytes, *out| {
+        const src = try gpa.dupeSentinel(u8, bytes, 0);
+        defer gpa.free(src);
+        const ast = try Ast.init(gpa, src, .{});
+        defer ast.deinit(gpa);
+        try std.testing.expectEqual(0, ast.errors.len);
+        out.* = try std.fmt.allocPrint(gpa, "{f}", .{ast.fmt(src, .plain)});
+    }
+    defer for (formatted) |out| gpa.free(out);
+    try std.testing.expectEqualStrings(formatted[0], formatted[1]);
+}
+
+test "windows line endings - front matter" {
+    const src = "---\r\n.a = 1,\r\n---\r\nbody\r\n";
+
+    const ast = try Ast.init(std.testing.allocator, src, .{ .delimiter = .{ .dashes = 3 } });
+    defer ast.deinit(std.testing.allocator);
+    try std.testing.expectEqual(0, ast.errors.len);
+    // what follows the document is not changed
+    const body = src[ast.nodes[0].loc.end..];
+    try std.testing.expectEqualStrings("---\r\nbody\r\n", body);
 }

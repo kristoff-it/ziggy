@@ -220,8 +220,9 @@ pub const Error = error{
 const NextError = error{ InvalidEscapeSequence, InvalidControlByte, InvalidUtf8 };
 
 /// Returns the next token, consuming it.
-/// When encountering a byte literal that contains invalid escape sequences,
-/// sets the correct fields in `d.meta` and returns `error.InvalidEscapeSequence`.
+/// When encountering a byte literal or a comment that contains an invalid
+/// sequence, sets the correct fields in `d.meta` and returns one of the errors
+/// in `NextError`.
 pub fn next(d: *const Deserializer) NextError!Token {
     const tok = d.tokenizer.next(d.src, true);
     switch (tok.tag) {
@@ -360,7 +361,7 @@ pub fn deserializeLeaky(
     };
 
     const result = try d.deserializeOne(T, try d.next(), true);
-    const end = tokenizer.next(src, true);
+    const end = try d.next();
     switch (end.tag) {
         .eof => {},
         .eod => meta.doc = .{ .lines = tokenizer.lines, .end = end.loc.end },
@@ -434,13 +435,16 @@ pub fn deserializeOne(d: *const Deserializer, T: type, first: Token, top_lvl: bo
             else => return d.unexpectedValue(first),
         },
         .comptime_float, .float => switch (first.tag) {
-            .integer_bin, .integer_oct, .integer_hex, .integer_dec => {
-                return @floatFromInt(std.fmt.parseInt(i64, first.loc.slice(d.src), 0) catch {
-                    // The token was already validated and parsing floats cannot overflow.
-                    unreachable;
+            // parseFloat does not support these, or is not precise.
+            .integer_bin, .integer_oct, .integer_hex => {
+                return @floatFromInt(std.fmt.parseInt(i128, first.loc.slice(d.src), 0) catch |err| {
+                    switch (err) {
+                        error.InvalidCharacter => unreachable,
+                        error.Overflow => return d.overflow(first),
+                    }
                 });
             },
-            .float => {
+            .integer_dec, .float => {
                 return std.fmt.parseFloat(T, first.loc.slice(d.src)) catch {
                     // The token was already validated and parsing floats cannot overflow.
                     unreachable;
@@ -1067,6 +1071,26 @@ test "float basics" {
     try std.testing.expectEqual(10.42, result);
 }
 
+test "float from integer" {
+    const cases: []const struct { [:0]const u8, Error!f64 } = &.{
+        .{ "-1_000", -1000 },
+        .{ "0x1e5", 0x1e5 },
+        .{ "0b101", 0b101 },
+        .{ "-0o17", -0o17 },
+        // bigger than an i64
+        .{ "18446744073709551615", 18446744073709551615.0 },
+        .{ "-0xffffffffffffffffffffffff", -0xffffffffffffffffffffffff.0 },
+        .{ "0x1ffffffffffffffffffffffffffffffff", error.Overflow },
+    };
+
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case[0]});
+        var meta: Meta = undefined;
+        const result = deserializeLeaky(f64, std.testing.allocator, case[0], &meta, .{});
+        try std.testing.expectEqual(case[1], result);
+    }
+}
+
 test "float special values" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1624,4 +1648,56 @@ test "invalid escapes in dict key" {
         case,
         error.InvalidEscapeSequence,
     )});
+}
+
+test "incomplete utf8 sequences" {
+    const Case = struct { a: u32 = 0, b: u32 = 0, c: []const u8 = "" };
+    const cases: []const struct { [:0]const u8, Error } = &.{
+        .{ ".c = \"\xc3", error.UnexpectedToken },
+        .{ ".c = \"\xc3\",", error.InvalidUtf8 },
+        .{ ".c = \\\\ m\xc3", error.InvalidUtf8 },
+        .{ "// c\xc3", error.InvalidUtf8 },
+        // used to skip the line after the comment
+        .{ "// c\xc3\n.a = 1,\n.b = 2,\n", error.InvalidUtf8 },
+        .{ ".a = 1,\n// c\xc3\n.b = 2,\n", error.InvalidUtf8 },
+        .{ ".a = 1, // c\xc3", error.InvalidUtf8 },
+        .{ ".a = 1 // c\xc3", error.InvalidUtf8 },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case[0]});
+        var meta: Meta = .init;
+        try std.testing.expectError(
+            case[1],
+            deserialize(Case, std.testing.allocator, case[0], &meta, .{}),
+        );
+    }
+}
+
+test "windows line endings" {
+    const case =
+        \\// comment
+        \\.a =
+        \\    \\one
+        \\    \\
+        \\    \\two
+        \\,
+        \\.b = .{
+        \\    .c = 1, // comment
+        \\},
+        \\
+    ;
+    const Case = struct { a: []const u8, b: struct { c: u32 } };
+
+    const gpa = std.testing.allocator;
+    const crlf = try std.mem.replaceOwned(u8, gpa, case, "\n", "\r\n");
+    defer gpa.free(crlf);
+    for ([_][]const u8{ case, crlf }) |bytes| {
+        const src = try gpa.dupeSentinel(u8, bytes, 0);
+        defer gpa.free(src);
+        var meta: Meta = .init;
+        const result = try deserialize(Case, gpa, src, &meta, .{});
+        defer result.deinit();
+        try std.testing.expectEqualStrings("one\n\ntwo", result.value.a);
+        try std.testing.expectEqual(1, result.value.b.c);
+    }
 }
