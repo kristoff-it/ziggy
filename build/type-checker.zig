@@ -205,7 +205,7 @@ fn validateZigContainer(
                 if (zig_kind == .@"struct" and comptime std.mem.indexOfScalar(
                     std.meta.FieldEnum(T),
                     skip_fields,
-                    std.meta.stringToEnum(std.meta.FieldEnum(T), f_name).?,
+                    @enumFromInt(f_idx),
                 ) != null) break :blk;
 
                 if (type_scope.fields.getPtr(f_name)) |field| {

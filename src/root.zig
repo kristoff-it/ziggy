@@ -48,17 +48,21 @@ pub const RenderMode = enum {
 pub fn Options(T: type) type {
     const std = @import("std");
 
+    // The default quota is not enough for containers with many fields.
+    @setEvalBranchQuota(std.math.maxInt(u32));
+    const FieldEnum = std.meta.FieldEnum(T);
+
     return struct {
         /// Fields listed here will not be (de)serialized. If `deserialize`
         /// is null, skipped fields must have a default value.
-        skip_fields: []const std.meta.FieldEnum(T) = &.{},
+        skip_fields: []const FieldEnum = &.{},
 
         /// If set, the source location of where this struct was loaded
         /// from in the Ziggy document will be saved in this field.
         /// The field in question must be:
         ///  - present in `skip_fields`
         ///  - of type `ziggy.Tokenizer.Token.Loc`
-        loc_field: ?std.meta.FieldEnum(T) = null,
+        loc_field: ?FieldEnum = null,
 
         /// Used by build-time Zig type <> Ziggy Schema compatibility
         /// validation for types that customize (de)serialization.
@@ -176,4 +180,40 @@ test {
     _ = Dynamic;
     _ = Dictionary;
     _ = schema;
+}
+
+test "containers with many fields" {
+    const std = @import("std");
+
+    const names = comptime blk: {
+        @setEvalBranchQuota(std.math.maxInt(u32));
+        var names: [1500][]const u8 = undefined;
+        for (&names, 0..) |*n, i| n.* = std.fmt.comptimePrint("f{}", .{i});
+        break :blk names;
+    };
+
+    const E = @Enum(u16, .exhaustive, &names, &std.simd.iota(u16, names.len));
+    const U = @Union(.auto, E, &names, &@splat(u32), &@splat(.{}));
+    const S = @Struct(.auto, null, names[0..300], &@splat(?u32), &@splat(.{
+        .default_value_ptr = &@as(?u32, null),
+    }));
+
+    inline for (
+        .{ E.f1499, U{ .f1499 = 5 }, S{ .f299 = 5 } },
+        .{ ".f1499", ".f1499(5)", ".f299=5" },
+    ) |value, src| {
+        var buf: [32]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try serialize(value, .{
+            .whitespace = .minified,
+            .emit_null_fields = false,
+        }, &w);
+        try std.testing.expectEqualStrings(src, w.buffered());
+
+        var meta: Deserializer.Meta = undefined;
+        const gpa = std.testing.allocator;
+        const result = try deserialize(@TypeOf(value), gpa, src, &meta, .{});
+        defer result.deinit();
+        try std.testing.expectEqual(value, result.value);
+    }
 }
