@@ -318,6 +318,7 @@ const Parser = struct {
                         .opt_bool_kw,
                         .opt_int_kw,
                         .opt_float_kw,
+                        .opt_any_kw,
                         .slice_sigil,
                         .dict_sigil,
                         .identifier,
@@ -388,6 +389,7 @@ const Parser = struct {
                         .opt_bool_kw,
                         .opt_int_kw,
                         .opt_float_kw,
+                        .opt_any_kw,
                         .slice_sigil,
                         .dict_sigil,
                         .identifier,
@@ -443,6 +445,7 @@ const Parser = struct {
                         .opt_bool_kw,
                         .opt_int_kw,
                         .opt_float_kw,
+                        .opt_any_kw,
                         .slice_sigil,
                         .dict_sigil,
                         .identifier,
@@ -513,6 +516,7 @@ const Parser = struct {
                     .opt_bool_kw,
                     .opt_int_kw,
                     .opt_float_kw,
+                    .opt_any_kw,
                     .bytes_kw,
                     .int_kw,
                     .float_kw,
@@ -810,6 +814,7 @@ const Parser = struct {
                     .opt_bool_kw,
                     .opt_int_kw,
                     .opt_float_kw,
+                    .opt_any_kw,
                     .slice_sigil,
                     .dict_sigil,
                     .bytes_kw,
@@ -890,6 +895,7 @@ const Parser = struct {
                     .opt_bool_kw,
                     .opt_int_kw,
                     .opt_float_kw,
+                    .opt_any_kw,
                     .slice_sigil,
                     .dict_sigil,
                     .bytes_kw,
@@ -1849,6 +1855,7 @@ pub fn validate(
                             .opt_bool_kw,
                             .opt_int_kw,
                             .opt_float_kw,
+                            .opt_any_kw,
                             => {},
                             else => {
                                 try errors.append(gpa, .{
@@ -2372,6 +2379,7 @@ pub fn validate(
                     .opt_bool_kw,
                     .opt_int_kw,
                     .opt_float_kw,
+                    .opt_any_kw,
                     => {
                         try errors.append(gpa, .{
                             .tag = .{
@@ -2449,6 +2457,7 @@ fn loadExpr(
             .opt_bool_kw,
             .opt_int_kw,
             .opt_float_kw,
+            .opt_any_kw,
             .slice_sigil,
             .dict_sigil,
             .identifier,
@@ -2458,7 +2467,12 @@ fn loadExpr(
             .bool_kw,
             .any_kw,
             => {
-                try stack.append(gpa, t);
+                try stack.append(gpa, .{
+                    // They accept the same values, '?any' only matters when
+                    // looking for missing fields.
+                    .tag = if (t.tag == .opt_any_kw) .any_kw else t.tag,
+                    .loc = t.loc,
+                });
             },
             else => break,
         }
@@ -2785,6 +2799,7 @@ pub fn resolveZiggyOffset(
             .opt_bool_kw,
             .opt_int_kw,
             .opt_float_kw,
+            .opt_any_kw,
             .bytes_kw,
             .bool_kw,
             .int_kw,
@@ -4140,4 +4155,97 @@ test "validate required fields when the document is empty" {
     try std.testing.expectEqual(1, errors.len);
     try std.testing.expect(errors[0].tag == .missing_field);
     try std.testing.expectEqualStrings("a", errors[0].tag.missing_field);
+}
+
+test "optional any" {
+    const schema_src =
+        \\$ = Root
+        \\
+        \\struct Root {
+        \\    a: ?any,
+        \\    b: any,
+        \\    c: ?Nested,
+        \\    d: []?any,
+        \\    e: {:}?any,
+        \\
+        \\    struct Nested {
+        \\        x: ?any,
+        \\        y: int,
+        \\    }
+        \\}
+        \\
+    ;
+
+    const cases: []const [2][:0]const u8 = &.{
+        .{
+            \\.b = 1,
+            ,
+            "",
+        },
+        .{
+            \\.a = null, .b = null, .c = .{ .y = 1 },
+            ,
+            "",
+        },
+        .{
+            \\.a = .{ .foo = [1, .bar({"k": null})] },
+            \\.b = 1,
+            \\.c = .{ .x = .foo, .y = 1 },
+            \\.d = [null, 1, .{ .foo = "bar" }],
+            \\.e = {"k": null, "j": [1]},
+            ,
+            "",
+        },
+        .{
+            \\.a = 1,
+            ,
+            \\6:7 schema: missing field 'b'
+            \\
+            ,
+        },
+        .{
+            \\.a = {"k": 1, "k": 2}, .b = 1, .c = .{ .x = 1 },
+            ,
+            \\14:17 duplicate field
+            \\46:47 schema: missing field 'y'
+            \\
+            ,
+        },
+        .{
+            "",
+            \\0:0 schema: missing field 'b'
+            \\
+            ,
+        },
+    };
+
+    const gpa = std.testing.allocator;
+
+    const schema_ast: Ast = try .init(gpa, schema_src);
+    defer schema_ast.deinit(gpa);
+    try std.testing.expectEqual(0, schema_ast.errors.len);
+    try std.testing.expectFmt(schema_src, "{f}", .{schema_ast.fmt(schema_src)});
+
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        const ziggy_ast: ZiggyAst = try .init(gpa, case[0], .{});
+        defer ziggy_ast.deinit(gpa);
+
+        try std.testing.expectEqual(0, ziggy_ast.errors.len);
+
+        const errors = try schema_ast.validate(gpa, schema_src, ziggy_ast, case[0]);
+        defer gpa.free(errors);
+
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+
+        for (errors) |err| {
+            try aw.writer.print("{}:{} {f}\n", .{
+                err.main_location.start,
+                err.main_location.end,
+                err.tag,
+            });
+        }
+        try std.testing.expectEqualStrings(case[1], aw.written());
+    }
 }

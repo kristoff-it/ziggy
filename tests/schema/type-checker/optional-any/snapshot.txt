@@ -1,0 +1,5 @@
+root.RootErrMissing.a: schema type '?any' (optional) requires this Zig struct field to have a default value
+root.RootErrType.a: has type '?u32' which is incompatible with '?any'
+root.RootErrType.b: has type '?dynamic.Dynamic' which is incompatible with 'any'
+root.RootErrType.c: has type '[]const ?bool' which is incompatible with '[]?any'
+              hint: zig child type is '?bool', schema has '?any'

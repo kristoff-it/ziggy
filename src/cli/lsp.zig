@@ -409,7 +409,8 @@ pub fn @"textDocument/completion"(
             const value_type = resolved.expr_it.next(schema.src);
             log.debug("missing value of type [{any}]", .{value_type});
             const completions: []const types.completion.Item = switch (value_type.tag) {
-                .any_kw => &.{
+                .any_kw, .opt_any_kw => (try arena.dupe(types.completion.Item, &.{
+                    .{ .label = "null", .kind = .Field },
                     .{
                         .label = "<any>",
                         .kind = .Field,
@@ -420,7 +421,7 @@ pub fn @"textDocument/completion"(
                             },
                         },
                     },
-                },
+                }))[if (value_type.tag == .opt_any_kw) 0 else 1..],
                 .bool_kw, .opt_bool_kw => (&[_]types.completion.Item{
                     .{ .label = "null", .kind = .Field },
                     .{ .label = "true", .kind = .Field },
