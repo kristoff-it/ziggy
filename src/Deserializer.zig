@@ -112,6 +112,7 @@ pub const Meta = struct {
             error.DuplicateField => "duplicate field",
             error.UnknownField => "unknown field",
             error.MissingField => "missing field",
+            error.LengthMismatch => "length mismatch",
 
             // Invalid escape sequences, etc. are always caught by the parser.
             error.InvalidEscapeSequence,
@@ -134,7 +135,7 @@ pub const Meta = struct {
             error.InvalidControlByte,
             error.InvalidUtf8,
             => unreachable, // handled above
-            error.Overflow => {},
+            error.Overflow, error.LengthMismatch => {},
             error.UnexpectedToken,
             error.UnexpectedValue,
             error.DuplicateField,
@@ -215,6 +216,7 @@ pub const Error = error{
     DuplicateField,
     UnknownField,
     MissingField,
+    LengthMismatch,
 } || NextError;
 
 const NextError = error{ InvalidEscapeSequence, InvalidControlByte, InvalidUtf8 };
@@ -521,37 +523,38 @@ pub fn deserializeOne(d: *const Deserializer, T: type, first: Token, top_lvl: bo
                 else => return d.unexpectedValue(first),
             }
         },
-        .array, .vector => |info| {
-            var arr: T = undefined;
+        inline .array, .vector => |info| {
+            var arr: [info.len]info.child = undefined;
 
-            if (first.tag != .lsb) return d.unexpectedValue(first);
-            if (arr.len == 0) {
-                const maybe_rsb = try d.next();
-                return if (maybe_rsb.tag == .rsb) arr else d.lengthMismatch(maybe_rsb);
+            // like slices, arrays of bytes are strings
+            if (@typeInfo(T) == .array and info.child == u8) {
+                const bytes = try d.deserializeOne([]u8, first, false);
+                defer d.gpa.free(bytes);
+                if (bytes.len != arr.len) return d.lengthMismatch(first);
+                @memcpy(&arr, bytes);
+                return arr;
             }
 
-            for (&arr, 0..) |*elem, idx| {
+            if (first.tag != .lsb) return d.unexpectedValue(first);
+            for (&arr) |*elem| {
                 const tok = try d.next();
-                if (tok.tag == .rsb) {
-                    return if (idx == arr.len - 1) arr else d.lengthMismatch(tok);
-                }
+                if (tok.tag == .rsb) return d.lengthMismatch(tok);
 
-                elem.* = try d.deserializeOne(
-                    info.child,
-                    try d.next(),
-                    false,
-                );
+                elem.* = try d.deserializeOne(info.child, tok, false);
 
                 switch (d.peek()) {
-                    .comma => {
-                        _ = try d.next();
-                        continue;
-                    },
-                    .rsb => return if (idx == arr.len - 1) arr else d.lengthMismatch(next),
+                    .comma => _ = try d.next(),
+                    .rsb => {},
                     else => return d.unexpected(try d.next()),
                 }
             }
-            comptime unreachable;
+
+            const last = try d.next();
+            return switch (last.tag) {
+                .rsb => arr,
+                .comma, .eod, .eof => d.unexpected(last),
+                else => d.lengthMismatch(last),
+            };
         },
         .@"struct" => |info| {
             if (root.getOptions(T)) |opt| if (opt.deserialize) |des| {
@@ -1623,5 +1626,93 @@ test "invalid escapes in dict key" {
         null,
         case,
         error.InvalidEscapeSequence,
+    )});
+}
+
+test "fixed size arrays" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const Case = struct {
+        array: [2]u32,
+        nested: [2][1]bool,
+        vector: @Vector(3, f32),
+        bytes: [3]u8,
+        empty: [0]u32,
+    };
+    const expected: Case = .{
+        .array = .{ 1, 2 },
+        .nested = .{ .{true}, .{false} },
+        .vector = .{ 1, 2.5, 3 },
+        .bytes = "a\nb".*,
+        .empty = .{},
+    };
+
+    var meta: Meta = .init;
+    try std.testing.expectEqualDeep(expected, try deserializeLeaky(Case, arena,
+        \\.array = [1, 2],
+        \\.nested = [[true], [false,],],
+        \\.vector = [1, 2.5, 3],
+        \\.bytes = "a\nb",
+        \\.empty = [],
+    , &meta, .{}));
+
+    // what the serializer writes can be read again
+    const Plain = struct { a: [2]u32, b: [3]u8 };
+    const plain: Plain = .{ .a = .{ 1, 2 }, .b = "abc".* };
+    var aw: Io.Writer.Allocating = .init(arena);
+    try root.serialize(plain, .{}, &aw.writer);
+    const src = try aw.toOwnedSliceSentinel(0);
+    try std.testing.expectEqualDeep(plain, try deserializeLeaky(Plain, arena, src, &meta, .{}));
+}
+
+test "fixed size arrays - errors" {
+    const check = struct {
+        fn check(T: type, src: [:0]const u8, err: Error, loc: []const u8) !void {
+            errdefer std.debug.print("{s} {s}\n", .{ @typeName(T), src });
+            var meta: Meta = .init;
+            try std.testing.expectError(
+                err,
+                deserializeLeaky(T, std.testing.allocator, src, &meta, .{}),
+            );
+            try std.testing.expectEqualStrings(loc, meta.error_loc.slice(src));
+        }
+    }.check;
+
+    try check([2]u32, "[]", error.LengthMismatch, "]");
+    try check([2]u32, "[1]", error.LengthMismatch, "]");
+    try check([2]u32, "[1,]", error.LengthMismatch, "]");
+    try check([2]u32, "[1, 2, 3]", error.LengthMismatch, "3");
+    try check([2]u32, "[1, 2,, 3]", error.UnexpectedToken, ",");
+    try check([2]u32, "[1,, 2]", error.UnexpectedToken, ",");
+    try check([2]u32, "[1 2]", error.UnexpectedToken, "2");
+    try check([2]u32, "[1, 2", error.UnexpectedToken, "");
+    try check([2]u32, "[1, 2,", error.UnexpectedToken, "");
+    try check([2]u32, "[1, true]", error.UnexpectedValue, "true");
+    try check([2]u32, "1", error.UnexpectedValue, "1");
+    try check([0]u32, "[1]", error.LengthMismatch, "1");
+    try check([0]u32, "[,]", error.UnexpectedToken, ",");
+    try check([2]u8, "\"abc\"", error.LengthMismatch, "\"abc\"");
+    try check([2]u8, "\"\\n\"", error.LengthMismatch, "\"\\n\"");
+    try check([2]u8, "[1, 2]", error.UnexpectedToken, "[");
+
+    const src = "[1, 2, 3]";
+    var meta: Meta = .init;
+    try std.testing.expectError(
+        error.LengthMismatch,
+        deserializeLeaky([2]u32, std.testing.allocator, src, &meta, .{}),
+    );
+    try std.testing.expectFmt(
+        \\<stdin>:1:8 length mismatch
+        \\|   [1, 2, 3]
+        \\|          ^
+        \\
+    , "{f}", .{meta.reportErrorsFmt(
+        std.testing.allocator,
+        .{},
+        null,
+        src,
+        error.LengthMismatch,
     )});
 }
