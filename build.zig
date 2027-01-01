@@ -118,6 +118,7 @@ pub fn build(b: *std.Build) !void {
     check.dependOn(&ziggy_check.step);
 
     const test_step = try setupTestStep(b, target, optimize, ansi_mod, cli_exe);
+    setupTreeSitter(b, target, optimize, test_step);
     setupFuzzStep(b, target, test_step, ziggy_mod);
     setupWasmStep(b, optimize, options, ziggy_mod, lsp);
 
@@ -136,6 +137,31 @@ pub fn build(b: *std.Build) !void {
         release.dependOn(&b.addFail(
             "error: git tag missing, cannot make release builds",
         ).step);
+    }
+}
+
+fn setupTreeSitter(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    test_step: *std.Build.Step,
+) void {
+    // We expose modules instead of installing static libraries because the latter
+    // would be compiled on every build, even when nobody is using them.
+    for ([_][]const u8{ "tree-sitter-ziggy", "tree-sitter-ziggy-schema" }) |name| {
+        const mod = b.addModule(name, .{
+            .root_source_file = b.path(b.fmt("{s}/src/root.zig", .{name})),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        mod.addCSourceFile(.{
+            .file = b.path(b.fmt("{s}/src/parser.c", .{name})),
+            .flags = &.{"-std=c11"},
+        });
+
+        const unit_tests = b.addTest(.{ .name = name, .root_module = mod });
+        test_step.dependOn(&b.addRunArtifact(unit_tests).step);
     }
 }
 

@@ -1,10 +1,11 @@
-const std = @import("std");
-const testing = std.testing;
+/// Corresponds to `TSLanguage` in the tree-sitter runtime of your choice.
+pub const Language = opaque {};
 
-export fn add(a: i32, b: i32) i32 {
-    return a + b;
-}
+extern fn tree_sitter_ziggy() callconv(.c) *const Language;
 
-test "basic add functionality" {
-    try testing.expect(add(3, 7) == 10);
+/// Returns the tree-sitter language for Ziggy Documents.
+pub const language = tree_sitter_ziggy;
+
+test {
+    _ = language();
 }
