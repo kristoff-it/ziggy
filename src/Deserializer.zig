@@ -220,8 +220,9 @@ pub const Error = error{
 const NextError = error{ InvalidEscapeSequence, InvalidControlByte, InvalidUtf8 };
 
 /// Returns the next token, consuming it.
-/// When encountering a byte literal that contains invalid escape sequences,
-/// sets the correct fields in `d.meta` and returns `error.InvalidEscapeSequence`.
+/// When encountering a byte literal or a comment that contains an invalid
+/// sequence, sets the correct fields in `d.meta` and returns one of the errors
+/// in `NextError`.
 pub fn next(d: *const Deserializer) NextError!Token {
     const tok = d.tokenizer.next(d.src, true);
     switch (tok.tag) {
@@ -360,7 +361,7 @@ pub fn deserializeLeaky(
     };
 
     const result = try d.deserializeOne(T, try d.next(), true);
-    const end = tokenizer.next(src, true);
+    const end = try d.next();
     switch (end.tag) {
         .eof => {},
         .eod => meta.doc = .{ .lines = tokenizer.lines, .end = end.loc.end },
@@ -1647,4 +1648,27 @@ test "invalid escapes in dict key" {
         case,
         error.InvalidEscapeSequence,
     )});
+}
+
+test "incomplete utf8 sequences" {
+    const Case = struct { a: u32 = 0, b: u32 = 0, c: []const u8 = "" };
+    const cases: []const struct { [:0]const u8, Error } = &.{
+        .{ ".c = \"\xc3", error.UnexpectedToken },
+        .{ ".c = \"\xc3\",", error.InvalidUtf8 },
+        .{ ".c = \\\\ m\xc3", error.InvalidUtf8 },
+        .{ "// c\xc3", error.InvalidUtf8 },
+        // used to skip the line after the comment
+        .{ "// c\xc3\n.a = 1,\n.b = 2,\n", error.InvalidUtf8 },
+        .{ ".a = 1,\n// c\xc3\n.b = 2,\n", error.InvalidUtf8 },
+        .{ ".a = 1, // c\xc3", error.InvalidUtf8 },
+        .{ ".a = 1 // c\xc3", error.InvalidUtf8 },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case[0]});
+        var meta: Meta = .init;
+        try std.testing.expectError(
+            case[1],
+            deserialize(Case, std.testing.allocator, case[0], &meta, .{}),
+        );
+    }
 }

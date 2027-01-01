@@ -724,6 +724,10 @@ const Parser = struct {
                         .main_location = p.tokenizer.first_invalid,
                     });
                 }
+                if (p.tok.tag == .comment_line) {
+                    p.tok = p.tokenizer.next(p.src, true);
+                    continue :retry p.tok.tag;
+                }
             },
         }
         // log.debug("new tok: [{t}] '{s}'", .{ p.tok.tag, p.tok.loc.slice(p.src) });
@@ -739,7 +743,7 @@ const Parser = struct {
 
     fn peek(p: *Parser) Token.Tag {
         var t = p.tokenizer;
-        return t.next(p.src, true).tag;
+        return nextSkipInvalid(&t, p.src).tag;
     }
 
     fn addChild(p: *Parser, tag: Node.Tag) !void {
@@ -983,6 +987,14 @@ fn renderComments(
         try w.writeAll("\n");
     }
     at_newline.* |= !first;
+}
+
+/// Skips comments, also those with invalid bytes.
+fn nextSkipInvalid(t: *Tokenizer, src: [:0]const u8) Token {
+    while (true) {
+        const tok = t.next(src, true);
+        if (tok.tag != .comment_line) return tok;
+    }
 }
 
 const Fixup = struct { err: Error, idx: u32 };
@@ -1298,7 +1310,7 @@ pub fn render(ast: Ast, src: [:0]const u8, mode: root.RenderMode, w: *Writer) Wr
                         }
 
                         const field_name = t.next(src, true);
-                        const field_separator = t.next(src, true);
+                        const field_separator = nextSkipInvalid(&t, src);
                         if (fixupApplies(next_fixup, field_name.loc.start)) {
                             assert(switch (parent_tag) {
                                 .braceless_struct,
@@ -1736,4 +1748,22 @@ test "only invalid strings are reported" {
     try std.testing.expectEqual(1, ast.errors.len);
     try std.testing.expect(ast.errors[0].tag == .invalid_control);
     try std.testing.expectEqualStrings("\x01", ast.errors[0].main_location.slice(case));
+}
+
+test "invalid utf8 in comments" {
+    const case = "// a\xc3\n.a // b\xe2\x82\n= 1, // c\xf0\n.b = 2,\n";
+
+    const ast = try Ast.init(std.testing.allocator, case, .{});
+    defer ast.deinit(std.testing.allocator);
+    try std.testing.expectEqual(3, ast.errors.len);
+    for (ast.errors, [_][]const u8{ "\xc3", "\xe2\x82", "\xf0" }) |err, bytes| {
+        try std.testing.expect(err.tag == .invalid_utf8);
+        try std.testing.expectEqualStrings(bytes, err.main_location.slice(case));
+    }
+    try std.testing.expect(!ast.has_syntax_errors);
+    try std.testing.expectFmt(
+        "// a\xc3\n.a // b\xe2\x82\n = 1, // c\xf0\n.b = 2,\n",
+        "{f}",
+        .{ast.fmt(case, .plain)},
+    );
 }

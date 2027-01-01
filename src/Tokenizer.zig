@@ -346,6 +346,9 @@ pub fn init(delimiter: Delimiter) Tokenizer {
 /// first invalid sequence / control byte will be tracked. If
 /// 'first_invalid.start' is 0 then the string is valid and requires no
 /// further validation.
+///
+/// Comments that contain an invalid sequence or control byte are returned as a
+/// 'comment_line' even when 'skip_comments' is true.
 pub fn next(t: *Tokenizer, src: [:0]const u8, skip_comments: bool) Token {
     var tok: Token = .{
         .tag = undefined,
@@ -897,30 +900,7 @@ pub fn next(t: *Tokenizer, src: [:0]const u8, skip_comments: bool) Token {
             },
 
             else => {
-                const len = if (src[t.idx] > 127) blk: {
-                    const len = std.unicode.utf8ByteSequenceLength(src[t.idx]) catch {
-                        if (t.first_invalid.start == 0) {
-                            t.first_invalid = .{
-                                .start = t.idx,
-                                .end = t.idx + 1,
-                            };
-                        }
-
-                        break :blk 1;
-                    };
-                    if (!std.unicode.utf8ValidateSlice(src[t.idx..][0..len])) {
-                        if (t.first_invalid.start == 0) {
-                            t.first_invalid = .{
-                                .start = t.idx,
-                                .end = t.idx + len,
-                            };
-                        }
-                    }
-
-                    break :blk len;
-                } else 1;
-
-                t.idx += len;
+                t.skipUtf8(src);
                 continue :state .bytes;
             },
         },
@@ -1036,29 +1016,7 @@ pub fn next(t: *Tokenizer, src: [:0]const u8, skip_comments: bool) Token {
             else => {
                 // Includes '\t'
 
-                const len = if (src[t.idx] > 127) blk: {
-                    const len = std.unicode.utf8ByteSequenceLength(src[t.idx]) catch {
-                        if (t.first_invalid.start == 0) {
-                            t.first_invalid = .{
-                                .start = t.idx,
-                                .end = t.idx + 1,
-                            };
-                        }
-                        break :blk 1;
-                    };
-                    if (!std.unicode.utf8ValidateSlice(src[t.idx..][0..len])) {
-                        if (t.first_invalid.start == 0) {
-                            t.first_invalid = .{
-                                .start = t.idx,
-                                .end = t.idx + len,
-                            };
-                        }
-                    }
-
-                    break :blk len;
-                } else 1;
-
-                t.idx += len;
+                t.skipUtf8(src);
                 continue :state .bytes_line_end;
             },
         },
@@ -1093,7 +1051,7 @@ pub fn next(t: *Tokenizer, src: [:0]const u8, skip_comments: bool) Token {
                     continue :state .comment_end;
                 }
 
-                if (!skip_comments) {
+                if (!skip_comments or t.first_invalid.start != 0) {
                     tok.loc.end = t.idx;
                     tok.tag = .comment_line;
                     return tok;
@@ -1113,7 +1071,7 @@ pub fn next(t: *Tokenizer, src: [:0]const u8, skip_comments: bool) Token {
             },
             '\n' => {
                 t.lines += 1;
-                if (!skip_comments) {
+                if (!skip_comments or t.first_invalid.start != 0) {
                     tok.loc.end = t.idx;
                     tok.tag = .comment_line;
                     t.idx += 1;
@@ -1124,28 +1082,7 @@ pub fn next(t: *Tokenizer, src: [:0]const u8, skip_comments: bool) Token {
                 continue :state .start;
             },
             else => {
-                const len = if (src[t.idx] > 127) blk: {
-                    const len = std.unicode.utf8ByteSequenceLength(src[t.idx]) catch {
-                        if (t.first_invalid.start == 0) {
-                            t.first_invalid = .{
-                                .start = t.idx,
-                                .end = t.idx + 1,
-                            };
-                        }
-                        break :blk 1;
-                    };
-                    if (!std.unicode.utf8ValidateSlice(src[t.idx..][0..len])) {
-                        if (t.first_invalid.start == 0) {
-                            t.first_invalid = .{
-                                .start = t.idx,
-                                .end = t.idx + len,
-                            };
-                        }
-                    }
-
-                    break :blk len;
-                } else 1;
-                t.idx += len;
+                t.skipUtf8(src);
                 continue :state .comment_end;
             },
         },
@@ -1164,6 +1101,22 @@ pub fn next(t: *Tokenizer, src: [:0]const u8, skip_comments: bool) Token {
     }
 
     comptime unreachable;
+}
+
+/// Moves past the UTF-8 sequence at the current position. An invalid sequence
+/// only includes the continuation bytes that are really there, so that we never
+/// skip a delimiter.
+fn skipUtf8(t: *Tokenizer, src: [:0]const u8) void {
+    const start = t.idx;
+    const max_len = std.unicode.utf8ByteSequenceLength(src[start]) catch 1;
+    t.idx += 1;
+    while (t.idx - start < max_len and src[t.idx] & 0xc0 == 0x80) t.idx += 1;
+
+    if (t.first_invalid.start == 0 and
+        !std.unicode.utf8ValidateSlice(src[start..t.idx]))
+    {
+        t.first_invalid = .{ .start = start, .end = t.idx };
+    }
 }
 
 fn evenSlashes(str: []const u8) bool {
@@ -1454,4 +1407,47 @@ test "string escapes" {
         .eof,
     }, false, .none);
     // zig fmt: on
+}
+
+test "incomplete utf8 sequences" {
+    const contexts: []const struct { []const u8, []const u8, Token.Tag } = &.{
+        .{ "\"x", "\"", .bytes_escapes_or_invalid },
+        .{ "\\\\x", "\n", .bytes_line_invalid },
+        .{ "// x", "\n", .comment_line },
+    };
+    const sequences: []const []const u8 = &.{
+        "\xc3", "\xe2", "\xe2\x82", "\xf0", "\xf0\x9f", "\xf0\x9f\x98",
+    };
+
+    const gpa = std.testing.allocator;
+    for (contexts) |context| for (sequences) |seq| {
+        const open, const close, const tag = context;
+        // what follows the sequence
+        for ([_][]const u8{ "", "a", "\xc3\xa9" }) |rest| {
+            const src = try std.fmt.allocPrintSentinel(
+                gpa,
+                "{s}{s}{s}{s}.a",
+                .{ open, seq, rest, close },
+                0,
+            );
+            defer gpa.free(src);
+            var t: Tokenizer = .init(.none);
+            try std.testing.expectEqual(tag, t.next(src, true).tag);
+            try std.testing.expectEqualStrings(seq, t.first_invalid.slice(src));
+            const next_tok = t.next(src, true);
+            try std.testing.expectEqual(.identifier, next_tok.tag);
+            try std.testing.expectEqualStrings(".a", next_tok.loc.slice(src));
+        }
+
+        // at the end of the source
+        const src = try std.fmt.allocPrintSentinel(gpa, "{s}{s}", .{ open, seq }, 0);
+        defer gpa.free(src);
+        var t: Tokenizer = .init(.none);
+        try std.testing.expectEqual(
+            if (tag == .bytes_escapes_or_invalid) .invalid else tag,
+            t.next(src, true).tag,
+        );
+        try std.testing.expectEqualStrings(seq, t.first_invalid.slice(src));
+        try std.testing.expectEqual(.eof, t.next(src, true).tag);
+    };
 }
