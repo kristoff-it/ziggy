@@ -59,6 +59,7 @@ module.exports = grammar({
         field("key", $.identifier),
         ":",
         field("value", $.expr),
+        optional(seq("=", field("default", $._default))),
       ),
 
     union_field: ($) =>
@@ -70,8 +71,47 @@ module.exports = grammar({
 
     doc_comment: (_) => repeat1(token(seq("///", /.*/))),
 
-    // string: (_) => seq('"', /[^"\n]*/, '"'),
-    // number: (_) => /\d+/,
+    // Default values, same syntax as in Ziggy Documents.
+    _default: ($) =>
+      choice(
+        $.list,
+        $.enum,
+        $.union_value,
+        $.string,
+        $.line_string,
+        $.number,
+        $.true,
+        $.false,
+        $.null,
+      ),
+
+    list: ($) => seq("[", commaSep($._default), "]"),
+    union_value: ($) => seq($.enum, token.immediate("("), $._default, ")"),
+    enum: (_) => token(seq(".", /[a-zA-Z_][a-zA-Z0-9_]*/)),
+
+    string: ($) =>
+      seq('"', repeat(choice($.string_content, $.escape_sequence)), '"'),
+    line_string: (_) => repeat1(token(seq("\\\\", /[^\n]*/))),
+    string_content: (_) => token.immediate(prec(1, /[^\\"\n]+/)),
+    escape_sequence: (_) =>
+      token.immediate(
+        seq("\\", /(\"|\\|\/|b|f|n|r|t|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2})/),
+      ),
+
+    number: (_) =>
+      choice(
+        "nan",
+        "inf",
+        "-inf",
+        token(/-?0b[_01]+/),
+        token(/-?0o[_0-7]+/),
+        token(/-?0x[_0-9a-fA-F]+/),
+        token(/-?[0-9][_0-9]*(\.[_0-9]+)?([eE][-+]?[0-9]+)?/),
+      ),
+
+    true: (_) => "true",
+    false: (_) => "false",
+    null: (_) => "null",
   },
 });
 
