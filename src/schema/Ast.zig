@@ -15,6 +15,8 @@ has_syntax_errors: bool,
 nodes: []const Node,
 errors: []const Error,
 scopes: Scopes = .empty,
+/// Default values, in the same order as their nodes.
+defaults: []const ZiggyAst = &.{},
 
 pub fn init(gpa: Allocator, src: [:0]const u8) !Ast {
     var p: Parser = .{ .gpa = gpa, .src = src };
@@ -24,6 +26,8 @@ pub fn init(gpa: Allocator, src: [:0]const u8) !Ast {
 pub fn deinit(ast: Ast, gpa: Allocator) void {
     gpa.free(ast.nodes);
     gpa.free(ast.errors);
+    for (ast.defaults) |d| d.deinit(gpa);
+    gpa.free(ast.defaults);
     for (ast.scopes.values()) |*v| {
         v.fields.deinit(gpa);
         v.types.deinit(gpa);
@@ -88,6 +92,15 @@ pub inline fn fieldTypeExpr(ast: *const Ast, field_idx: u32) ?TypeExpr {
     return null;
 }
 
+/// Returns the location of the default value of a struct field.
+/// In case of a field without a default value, returns null.
+pub fn fieldDefault(ast: *const Ast, field_idx: u32) ?Loc {
+    if (ast.nodes[field_idx].tag != .struct_field) return null;
+    assert(ast.nodes[field_idx + 1].tag == .type_expr);
+    const default_idx = ast.nodes[field_idx + 1].next_idx;
+    return if (default_idx == 0) null else ast.nodes[default_idx].loc;
+}
+
 /// Searches recursively upwards for `type_name` starting from `starting_scope`.
 /// Returns the node_idx of the found container type. Its parent_idx is the new scope.
 pub fn findContainerType(ast: *const Ast, starting_scope: u32, type_name: []const u8) ?u32 {
@@ -133,6 +146,9 @@ pub const Error = struct {
         infinite_loop_field,
         empty_union,
         unreachable_type, // TODO
+        default_syntax: @FieldType(ZiggyAst.Error, "tag"),
+        unsupported_default,
+        invalid_default: @FieldType(ValidationError, "tag"),
 
         pub fn format(t: @This(), w: *Writer) !void {
             switch (t) {
@@ -182,6 +198,10 @@ pub const Error = struct {
                 .unreachable_type => {
                     try w.print("unreferenced nested type", .{});
                 },
+                .unsupported_default => {
+                    try w.print("default values cannot contain dictionaries or structs", .{});
+                },
+                inline .default_syntax, .invalid_default => |tag| try tag.format(w),
             }
         }
     },
@@ -217,6 +237,7 @@ pub const Node = struct {
         root,
         root_expr,
         type_expr,
+        default_value, // next sibling of a struct field's type_expr
         @"struct",
         struct_field,
         @"union",
@@ -239,6 +260,7 @@ const Parser = struct {
     scopes: Scopes = .empty,
     nodes: std.ArrayList(Node) = .empty,
     errors: std.ArrayList(Error) = .empty,
+    defaults: std.ArrayList(ZiggyAst) = .empty,
 
     const Ref = struct {
         /// 0 means that this is a ref in the root expression
@@ -267,6 +289,8 @@ const Parser = struct {
         p.nodes.deinit(p.gpa);
         p.errors.deinit(p.gpa);
         p.refs.deinit(p.gpa);
+        for (p.defaults.items) |d| d.deinit(p.gpa);
+        p.defaults.deinit(p.gpa);
         for (p.scopes.values()) |*v| {
             v.fields.deinit(p.gpa);
             v.types.deinit(p.gpa);
@@ -503,7 +527,7 @@ const Parser = struct {
                     }
                 }
             },
-            .root_expr => unreachable,
+            .root_expr, .default_value => unreachable,
             .type_expr => {
                 while (true) : (p.consume()) switch (p.tok.tag) {
                     .opt_slice_sigil, .opt_dict_sigil, .slice_sigil, .dict_sigil => continue,
@@ -582,6 +606,9 @@ const Parser = struct {
                         }
                     },
                     .union_field, .struct_field => {
+                        if (p.node().tag == .struct_field and p.tok.tag == .eq) {
+                            try p.defaultValue();
+                        }
                         if (p.tok.tag == .comma) {
                             p.node().loc.end = p.tok.loc.end;
                             p.consume();
@@ -963,6 +990,54 @@ const Parser = struct {
         comptime unreachable;
     }
 
+    fn defaultValue(p: *Parser) !void {
+        assert(p.tok.tag == .eq);
+
+        try p.defaults.ensureUnusedCapacity(p.gpa, 1);
+        const value: ZiggyAst = try .initValue(p.gpa, p.src, .{
+            .start = p.tok.loc.start,
+            .end = p.tok.loc.end,
+        });
+        p.defaults.appendAssumeCapacity(value);
+
+        if (value.errors.len > 0) {
+            const e = value.errors[0];
+            try p.err(.{
+                .tag = .{ .default_syntax = e.tag },
+                .main_location = .{ .start = e.main_location.start, .end = e.main_location.end },
+            });
+        } else for (value.nodes[1..]) |n| switch (n.tag) {
+            .dict_h, .dict_v, .struct_h, .struct_v => {
+                try p.err(.{
+                    .tag = .unsupported_default,
+                    .main_location = .{ .start = n.loc.start, .end = n.loc.end },
+                });
+                break;
+            },
+            else => {},
+        };
+
+        var end = value.nodes[0].loc.end;
+        if (value.has_syntax_errors) {
+            // continue after the field
+            var t: ZiggyTokenizer = .{ .lines = 0, .delimiter = .none, .idx = end };
+            end = while (true) {
+                const tok = t.next(p.src, false);
+                switch (tok.tag) {
+                    .comma, .rb, .eof => break tok.loc.start,
+                    else => {},
+                }
+            };
+        } else {
+            p.tok.loc = .{ .start = value.nodes[1].loc.start, .end = value.nodes[1].loc.end };
+            try p.addChild(.default_value);
+            p.node().loc.end = p.tok.loc.end;
+            p.up();
+        }
+        p.tokenizer.idx = end;
+        p.consume();
+    }
+
     fn addRoot(p: *Parser) !void {
         assert(p.meta.items.len == 0);
         assert(p.nodes.items.len == 0);
@@ -1096,6 +1171,8 @@ const Parser = struct {
             .unbound_docs,
             .missing_token,
             .field_after_decl,
+            .default_syntax,
+            .unsupported_default,
             => {
                 p.has_syntax_errors = true;
             },
@@ -1114,6 +1191,7 @@ const Parser = struct {
             .infinite_loop_field,
             .empty_union,
             .unreachable_type,
+            .invalid_default,
             => {},
         }
         return p.errors.append(p.gpa, e);
@@ -1161,12 +1239,34 @@ const Parser = struct {
         if (!p.has_syntax_errors) try p.validateIdentifiers();
 
         defer p.scopes = .empty;
-        return .{
-            .has_syntax_errors = p.has_syntax_errors,
+        var ast: Ast = .{
+            .has_syntax_errors = undefined,
             .nodes = try p.nodes.toOwnedSlice(p.gpa),
-            .errors = try p.errors.toOwnedSlice(p.gpa),
+            .errors = &.{},
             .scopes = p.scopes,
+            .defaults = try p.defaults.toOwnedSlice(p.gpa),
         };
+        if (p.errors.items.len == 0) try p.validateDefaults(ast);
+        ast.has_syntax_errors = p.has_syntax_errors;
+        ast.errors = try p.errors.toOwnedSlice(p.gpa);
+        return ast;
+    }
+
+    fn validateDefaults(p: *Parser, ast: Ast) !void {
+        var idx: usize = 0;
+        for (ast.nodes) |n| {
+            if (n.tag != .default_value) continue;
+            const value = ast.defaults[idx];
+            idx += 1;
+
+            const scope_idx = ast.nodes[n.parent_idx].parent_idx;
+            const errors = try ast.validateExpr(p.gpa, p.src, scope_idx, n.parent_idx + 1, value, p.src);
+            defer p.gpa.free(errors);
+            for (errors) |e| try p.err(.{
+                .tag = .{ .invalid_default = e.tag },
+                .main_location = .{ .start = e.main_location.start, .end = e.main_location.end },
+            });
+        }
     }
 
     fn validateIdentifiers(p: *Parser) !void {
@@ -1561,11 +1661,12 @@ fn containerInfoImpl(nodes: []const Node, src: [:0]const u8, container_idx: u32)
 /// formatting from happening.
 pub fn fmt(ast: Ast, src: [:0]const u8) Fmt {
     assert(!ast.has_syntax_errors);
-    return .{ .nodes = ast.nodes, .src = src };
+    return .{ .nodes = ast.nodes, .defaults = ast.defaults, .src = src };
 }
 
 const Fmt = struct {
     nodes: []const Node,
+    defaults: []const ZiggyAst,
     src: [:0]const u8,
 
     pub fn format(f: Fmt, w: *Writer) !void {
@@ -1587,6 +1688,7 @@ const Fmt = struct {
         } else 1;
 
         try w.writeAll("\n\n");
+        var next_default: u32 = 0;
         var indent: u32 = 0;
         var direction: enum { enter, leave } = .enter;
         container: while (container_idx != 0) {
@@ -1633,6 +1735,13 @@ const Fmt = struct {
                                     const expr_src = f.nodes[expr_idx].loc.slice(f.src);
                                     var it = std.mem.tokenizeAny(u8, expr_src, " \t\r\n");
                                     while (it.next()) |tok| try w.writeAll(tok);
+                                    if (f.nodes[expr_idx].next_idx != 0) {
+                                        const value = f.defaults[next_default];
+                                        next_default += 1;
+                                        try w.writeAll(" =");
+                                        if (value.nodes[1].tag != .bytes_multiline) try w.writeByte(' ');
+                                        try value.renderValue(f.src, indent, w);
+                                    }
                                 } else {
                                     try w.writeAll(field_name.loc.slice(field_src));
                                 }
@@ -1786,6 +1895,19 @@ pub fn validate(
     ziggy_ast: ZiggyAst,
     ziggy_src: [:0]const u8,
 ) ![]const ValidationError {
+    return schema_ast.validateExpr(gpa, schema_src, 0, 2, ziggy_ast, ziggy_src);
+}
+
+fn validateExpr(
+    schema_ast: Ast,
+    gpa: Allocator,
+    schema_src: [:0]const u8,
+    // where to start looking up the identifiers in the type expression
+    scope_idx: u32,
+    expr_idx: u32,
+    ziggy_ast: ZiggyAst,
+    ziggy_src: [:0]const u8,
+) ![]const ValidationError {
     assert(schema_ast.errors.len == 0);
     assert(ziggy_ast.errors.len == 0);
 
@@ -1796,7 +1918,7 @@ pub fn validate(
 
     var any_ziggy_start: ?*const ZiggyAst.Node = null;
     var scopes_stack: std.ArrayList(u32) = .empty;
-    try scopes_stack.append(gpa, 0);
+    try scopes_stack.append(gpa, scope_idx);
     defer scopes_stack.deinit(gpa);
 
     var seen_fields_stack: std.ArrayList(union(enum) {
@@ -1814,8 +1936,7 @@ pub fn validate(
     var errors: std.ArrayList(ValidationError) = .empty;
     defer errors.deinit(gpa);
 
-    // load root type expr
-    try schema_ast.loadExpr(gpa, schema_src, &type_expr_stack, 2);
+    try schema_ast.loadExpr(gpa, schema_src, &type_expr_stack, expr_idx);
     if (type_expr_stack.items[type_expr_idx].tag == .any_kw) {
         any_ziggy_start = &ziggy_ast.nodes[0];
     }
@@ -2091,6 +2212,9 @@ pub fn validate(
                                     },
                                     .main_location = node.loc,
                                 });
+                                ziggy_it.skip();
+                                assert(ziggy_it.next() == .exit);
+                                continue;
                             },
                         }
                     },
@@ -2292,12 +2416,13 @@ pub fn validate(
                                 const scope = schema_ast.scopes.get(container_idx).?;
                                 var it = bits.iterator(.{ .kind = .unset });
                                 while (it.next()) |field_idx| {
-                                    // Fields of outer type '?', '{:}' and '[]' can be omitted.
+                                    // Fields of outer type '?', '{:}' and '[]' can be omitted, and so can
+                                    // fields that have a default value.
                                     const scope_field = scope.fields.values()[field_idx];
                                     const offset = schema_ast.nodes[scope_field.idx + 1].loc.start;
                                     switch (schema_src[offset]) {
                                         '?', '{', '[' => continue,
-                                        else => try errors.append(gpa, .{
+                                        else => if (schema_ast.fieldDefault(scope_field.idx) == null) try errors.append(gpa, .{
                                             .tag = .{
                                                 .missing_field = scope_field.loc.slice(
                                                     schema_src,
@@ -2401,7 +2526,7 @@ pub fn validate(
                                         const offset = schema_ast.nodes[scope_field.idx + 1].loc.start;
                                         switch (schema_src[offset]) {
                                             '?', '{', '[' => {},
-                                            else => try errors.append(gpa, .{
+                                            else => if (schema_ast.fieldDefault(scope_field.idx) == null) try errors.append(gpa, .{
                                                 .tag = .{ .missing_field = scope_field.loc.slice(schema_src) },
                                                 .main_location = .{ .start = 0, .end = 0 },
                                             }),
@@ -3286,7 +3411,6 @@ test "validate structs" {
             \\9:10 schema: missing field 'qux'
             \\22:44 schema: unknown field
             \\45:46 schema: missing field 'qix'
-            \\59:60 schema: missing field 'bax'
             \\
             ,
         },
@@ -3493,6 +3617,18 @@ test "validate unions" {
             \\60:65 schema: expected {:} found bool
             \\80:84 schema: missing union value of type {:}int
             \\98:106 schema: expected Bar found bytes
+            \\
+            ,
+        },
+        .{
+            \\.bar = .qux(1),
+            \\.baz = {"a": .qux(.qux(1))},
+            \\.bax = {},
+            \\.bor = {},
+            \\.boz = {},
+            ,
+            \\7:14 schema: expected bool found union
+            \\29:42 schema: expected bool found union
             \\
             ,
         },
@@ -4001,6 +4137,160 @@ test "optionals - slices" {
         }
         try std.testing.expectEqualStrings(case[1], aw.written());
     }
+}
+
+test "default values" {
+    const case =
+        \\$ = Root
+        \\
+        \\struct Root {
+        \\    a: int = -0x10,
+        \\    b: float = 1,
+        \\    c: ?float = -inf,
+        \\    d: bool = true,
+        \\    /// docs
+        \\    e: bytes = "a, } \" \u0041",
+        \\    f: ?[]int = null,
+        \\    g: Kind = .small,
+        \\    h: ?Kind = .big(.b("x")),
+        \\    i: any = .foo(.bar(1)),
+        \\    k: []int = [],
+        \\    l: ?[]Kind = [.small, .big(.b("]"))],
+        \\    m: []bytes = [
+        \\        "a",
+        \\        "b",
+        \\    ],
+        \\    n: bytes =
+        \\        \\a, }
+        \\        \\"b"
+        \\    ,
+        \\    o: [][]int = [[1, 2], []],
+        \\    p: any = .foo([.bar([
+        \\        1,
+        \\    ])]),
+        \\    j: int,
+        \\
+        \\    union Kind {
+        \\        small,
+        \\        big: Nested,
+        \\
+        \\        union Nested {
+        \\            b: ?bytes,
+        \\        }
+        \\    }
+        \\}
+        \\
+    ;
+
+    const gpa = std.testing.allocator;
+    const ast = try Ast.init(gpa, case);
+    defer ast.deinit(gpa);
+    try std.testing.expectEqual(0, ast.errors.len);
+    try std.testing.expectFmt(case, "{f}", .{ast.fmt(case)});
+
+    const docs: []const struct { [:0]const u8, []const u8 } = &.{
+        .{ ".j = 1", "" },
+        .{ ".j = 1, .a = 5", "" },
+        .{ ".j = 1, .a = null", "schema: expected int found null" },
+        .{ ".a = 5", "schema: missing field 'j'" },
+        .{ "", "schema: missing field 'j'" },
+    };
+    for (docs) |doc| {
+        const ziggy_ast: ZiggyAst = try .init(gpa, doc[0], .{});
+        defer ziggy_ast.deinit(gpa);
+        const errors = try ast.validate(gpa, case, ziggy_ast, doc[0]);
+        defer gpa.free(errors);
+        try std.testing.expectEqual(@intFromBool(doc[1].len > 0), errors.len);
+        for (errors) |err| try std.testing.expectFmt(doc[1], "{f}", .{err.tag});
+    }
+}
+
+test "default values - errors" {
+    const unsupported = "default values cannot contain dictionaries or structs";
+    const cases: []const [3][]const u8 = &.{
+        // default value, location, error
+        .{ "int = 1.5,", "1.5", "schema: expected int found float" },
+        .{ "int = null,", "null", "schema: expected int found null" },
+        .{ "[]int = 1,", "1", "schema: expected [] found int" },
+        .{ "?K = \"a\",", "\"a\"", "schema: expected ?K found bytes" },
+        .{ "int = .b(1),", ".b(1)", "schema: expected int found union" },
+        .{ "K = .c,", ".c", "schema: unknown union case" },
+        .{ "K = .b,", ".b", "schema: missing union value of type int" },
+        .{ "K = .a(1),", ".a(1)", "schema: union case with unexpected value" },
+        .{ "K = .b(true),", "true", "schema: expected int found bool" },
+        .{ "S = .a,", ".a", "schema: expected S found enum" },
+        .{ "int = ,", "=", "missing following value" },
+        .{ "int = nope,", "nope", "unexpected token" },
+        .{ "bytes = \"a\\q\",", "\\", "invalid escape sequence" },
+        .{ "K = .b(1,", "1", "missing token: ')' after union value" },
+        .{ "K = .b(1 2),", "1", "missing token: ')' after union value" },
+        .{ "[]int = [1, true],", "true", "schema: expected int found bool" },
+        .{ "[]int = [1 2],", "1", "missing token: ',' after array value" },
+        .{ "[]K = [.a, .c],", ".c", "schema: unknown union case" },
+        .{ "K = [.a],", "[.a]", "schema: expected K found []" },
+        .{ "[][]int = [[1], [true]],", "true", "schema: expected int found bool" },
+        .{ "K = .b([1]),", "[1]", "schema: expected int found []" },
+        .{ "S = .{ .a = 1, },", ".{ .a = 1, }", unsupported },
+        .{ "any = [.b({})],", "{}", unsupported },
+        .{ "int = 1 g: int,", "1", "missing comma after field" },
+    };
+
+    const gpa = std.testing.allocator;
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case[0]});
+        const src = try std.fmt.allocPrintSentinel(
+            gpa,
+            "$ = Root struct Root {{ f: {s} }} union K {{ a, b: int }} struct S {{}}",
+            .{case[0]},
+            0,
+        );
+        defer gpa.free(src);
+        const ast = try Ast.init(gpa, src);
+        defer ast.deinit(gpa);
+        try std.testing.expectEqual(1, ast.errors.len);
+        try std.testing.expectEqualStrings(case[1], ast.errors[0].main_location.slice(src));
+        try std.testing.expectFmt(case[2], "{f}", .{ast.errors[0].tag});
+    }
+}
+
+test "default values - fmt" {
+    const src =
+        \\$ = R struct R {
+        \\ a: K=.b( .c(
+        \\ 1 ) ), c: []K=[.d ,.b(.c( 1))
+        \\ ], d: []int = [1,2 , ], b: int =2 }
+        \\union K { b: L, d } union L { c: int }
+    ;
+    const gpa = std.testing.allocator;
+    const ast = try Ast.init(gpa, src);
+    defer ast.deinit(gpa);
+    try std.testing.expectEqual(0, ast.errors.len);
+
+    const fields = ast.scopes.get(ast.findContainerType(0, "R").?).?.fields;
+    const b = ast.nodes[fields.get("b").?.idx];
+    try std.testing.expectEqualStrings("b: int =2", b.loc.slice(src));
+
+    try std.testing.expectFmt(
+        \\$ = R
+        \\
+        \\struct R {
+        \\    a: K = .b(.c(1)),
+        \\    c: []K = [.d, .b(.c(1))],
+        \\    d: []int = [
+        \\        1,
+        \\        2,
+        \\    ],
+        \\    b: int = 2,
+        \\}
+        \\union K {
+        \\    b: L,
+        \\    d,
+        \\}
+        \\union L {
+        \\    c: int,
+        \\}
+        \\
+    , "{f}", .{ast.fmt(src)});
 }
 
 test "optionals - dicts" {

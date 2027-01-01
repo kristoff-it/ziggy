@@ -3,6 +3,9 @@
 	"name": "Ziggy Schema",
 	"patterns": [
 		{
+			"include": "#defaults"
+		},
+		{
 			"include": "#keywords"
 		},
 		{
@@ -19,6 +22,70 @@
 		}
 	],
 	"repository": {
+		"defaults": {
+			"patterns": [
+				{
+					"name": "string.multiline.ziggy_schema",
+					"begin": "\\\\\\\\",
+					"end": "$"
+				},
+				{
+					"begin": "[=(]\\s*\\[",
+					"end": "\\]",
+					"patterns": [
+						{
+							"include": "#list"
+						}
+					]
+				},
+				{
+					"name": "string.quoted.double.ziggy_schema",
+					"begin": "\"",
+					"end": "\"|$",
+					"patterns": [
+						{
+							"include": "#stringcontent"
+						}
+					]
+				},
+				{
+					"match": "[=(]\\s*(true|false|null|nan|-?inf)\\b",
+					"captures": {
+						"1": {
+							"name": "constant.language.ziggy_schema"
+						}
+					}
+				},
+				{
+					"name": "constant.numeric.ziggy_schema",
+					"match": "(?<![_a-zA-Z0-9])-?(0b[_01]+|0o[_0-7]+|0x[_0-9a-fA-F]+|[0-9][_0-9]*(\\.[_0-9]+)?([eE][-+]?[0-9]+)?)\\b"
+				},
+				{
+					"name": "constant.other.enum.ziggy_schema",
+					"match": "\\.[_a-zA-Z][_a-zA-Z0-9]*\\b"
+				}
+			]
+		},
+		"list": {
+			"patterns": [
+				{
+					"begin": "\\[",
+					"end": "\\]",
+					"patterns": [
+						{
+							"include": "#list"
+						}
+					]
+				},
+				{
+					"name": "constant.language.ziggy_schema",
+					"match": "(?<![.\\w])(true|false|null|nan|-?inf)\\b"
+				},
+				{
+					"include": "#defaults"
+				}
+			]
+		},
 		"variables": {
 			"patterns": [
 				{

@@ -706,6 +706,15 @@ pub fn @"textDocument/hover"(
         out.writer.print("\n", .{}) catch return error.OutOfMemory;
     }
 
+    if (schema.ast.fieldDefault(resolved.field_idx)) |default| {
+        const value = default.slice(schema.src);
+        if (std.mem.findScalar(u8, value, '\n') == null) {
+            out.writer.print("Default: `{s}`\n", .{value}) catch return error.OutOfMemory;
+        } else {
+            out.writer.print("Default:\n```ziggy\n{s}\n```\n", .{value}) catch return error.OutOfMemory;
+        }
+    }
+
     // // container docs
     // if (resolved.field_idx != 0) blk: {
     //     const scope_node = schema.ast.nodes[resolved.scope_idx];
