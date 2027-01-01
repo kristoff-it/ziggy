@@ -666,9 +666,7 @@ fn getGitVersion(b: *std.Build) Version {
 
             // Check that the commit hash is prefixed with a 'g'
             // (it's a Git convention)
-            if (commit_id.len < 1 or commit_id[0] != 'g') {
-                std.debug.panic("Unexpected `git describe` output: {s}\n", .{git_describe});
-            }
+            if (commit_id.len < 1 or commit_id[0] != 'g') return .unknown;
 
             // The version is reformatted in accordance with
             // the https://semver.org specification.
@@ -680,10 +678,9 @@ fn getGitVersion(b: *std.Build) Version {
                 }),
             };
         },
-        else => std.debug.panic(
-            "Unexpected `git describe` output: {s}\n",
-            .{git_describe},
-        ),
+        // Not one of our tags. When Ziggy is copied into another repository,
+        // for example as a package, git describes that repository.
+        else => return .unknown,
     }
 }
 
