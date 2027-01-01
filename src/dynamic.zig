@@ -224,15 +224,10 @@ pub fn Dictionary(comptime T: type) type {
                     return if (top_lvl) result else d.unexpected(first);
                 },
                 .lb => return deserializeDict(d, first),
-                .dotlb => blk: {
-                    const tok = try d.next();
-                    if (tok.tag != .identifier) return d.unexpected(tok);
-                    break :blk tok;
-                },
+                .dotlb => try d.next(),
                 else => return d.unexpected(first),
             };
 
-            assert(field_token.tag == .identifier);
             while (true) {
                 switch (field_token.tag) {
                     .identifier => {},

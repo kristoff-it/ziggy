@@ -578,15 +578,10 @@ pub fn deserializeOne(d: *const Deserializer, T: type, first: Token, top_lvl: bo
                     } else return d.unexpected(first);
                 },
                 .lb => return try d.deserializeDict(T, &result, info, &seen, first),
-                .dotlb => blk: {
-                    const tok = try d.next();
-                    if (tok.tag != .identifier) return d.unexpected(tok);
-                    break :blk tok;
-                },
+                .dotlb => try d.next(),
                 else => return d.unexpectedValue(first),
             };
 
-            assert(field_token.tag == .identifier);
             outer: while (true) { // this is safe because we're filling `seen`
                 switch (field_token.tag) {
                     .identifier => {},
@@ -1624,4 +1619,53 @@ test "invalid escapes in dict key" {
         case,
         error.InvalidEscapeSequence,
     )});
+}
+
+test "empty struct" {
+    const Vector = struct { x: f32 = 1, z: ?f32 = null };
+    const Action = union(enum) { move: Vector };
+    const Case = struct {
+        a: Vector = .{},
+        b: Action = .{ .move = .{} },
+        c: []const Vector = &.{},
+        d: root.Dictionary(Vector) = .empty,
+        e: root.Dictionary(Vector) = .empty,
+        f: struct { required: ?u32 } = .{ .required = null },
+    };
+
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var meta: Meta = .init;
+    const result = try deserializeLeaky(
+        Case,
+        arena,
+        \\.a = .{},
+        \\.b = .move(.{}),
+        \\.c = [.{}, .{ .x = 2 }, .{}],
+        \\.d = { "k": .{} },
+        \\.e = .{},
+    ,
+        &meta,
+        .{},
+    );
+    try std.testing.expectEqual(Vector{}, result.a);
+    try std.testing.expectEqual(Vector{}, result.b.move);
+    try std.testing.expectEqualSlices(Vector, &.{ .{}, .{ .x = 2 }, .{} }, result.c);
+    try std.testing.expectEqual(Vector{}, result.d.fields.get("k").?);
+    try std.testing.expectEqual(0, result.e.fields.count());
+    _ = try deserializeLeaky(Vector, arena, ".{}", &meta, .{});
+    _ = try deserializeLeaky(*root.Dynamic, arena, ".a = .{}", &meta, .{});
+
+    const errors: []const struct { [:0]const u8, Error } = &.{
+        .{ ".f = .{}", error.MissingField },
+        .{ ".a = .{,}", error.UnexpectedToken },
+        .{ ".a = .{", error.UnexpectedToken },
+        .{ ".a = .{]", error.UnexpectedToken },
+    };
+    for (errors) |case| try std.testing.expectError(
+        case[1],
+        deserializeLeaky(Case, arena, case[0], &meta, .{}),
+    );
 }
