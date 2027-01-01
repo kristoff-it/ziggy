@@ -434,13 +434,16 @@ pub fn deserializeOne(d: *const Deserializer, T: type, first: Token, top_lvl: bo
             else => return d.unexpectedValue(first),
         },
         .comptime_float, .float => switch (first.tag) {
-            .integer_bin, .integer_oct, .integer_hex, .integer_dec => {
-                return @floatFromInt(std.fmt.parseInt(i64, first.loc.slice(d.src), 0) catch {
-                    // The token was already validated and parsing floats cannot overflow.
-                    unreachable;
+            // parseFloat does not support these, or is not precise.
+            .integer_bin, .integer_oct, .integer_hex => {
+                return @floatFromInt(std.fmt.parseInt(i128, first.loc.slice(d.src), 0) catch |err| {
+                    switch (err) {
+                        error.InvalidCharacter => unreachable,
+                        error.Overflow => return d.overflow(first),
+                    }
                 });
             },
-            .float => {
+            .integer_dec, .float => {
                 return std.fmt.parseFloat(T, first.loc.slice(d.src)) catch {
                     // The token was already validated and parsing floats cannot overflow.
                     unreachable;
@@ -1065,6 +1068,26 @@ test "float basics" {
     const result = try deserializeLeaky(f64, arena, case, &meta, .{});
 
     try std.testing.expectEqual(10.42, result);
+}
+
+test "float from integer" {
+    const cases: []const struct { [:0]const u8, Error!f64 } = &.{
+        .{ "-1_000", -1000 },
+        .{ "0x1e5", 0x1e5 },
+        .{ "0b101", 0b101 },
+        .{ "-0o17", -0o17 },
+        // bigger than an i64
+        .{ "18446744073709551615", 18446744073709551615.0 },
+        .{ "-0xffffffffffffffffffffffff", -0xffffffffffffffffffffffff.0 },
+        .{ "0x1ffffffffffffffffffffffffffffffff", error.Overflow },
+    };
+
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case[0]});
+        var meta: Meta = undefined;
+        const result = deserializeLeaky(f64, std.testing.allocator, case[0], &meta, .{});
+        try std.testing.expectEqual(case[1], result);
+    }
 }
 
 test "float special values" {
