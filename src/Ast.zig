@@ -1781,6 +1781,7 @@ test "invalid control bytes outside strings" {
         .{ ".a = [1, \x002]", true },
         .{ ".a = 1, // \x01", true },
         .{ ".a = 1, // \x00", true },
+        .{ "// \x01 more \x01\n.a = 1,", true },
         .{ ".a = \"\x01\"", false },
         .{ ".a = \\\\\x01", false },
     };
