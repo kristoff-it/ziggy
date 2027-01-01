@@ -123,20 +123,23 @@ pub fn indent(s: *const Serializer, level: usize) !void {
 
 fn escapeString(s: *const Serializer, str: []const u8, indent_level: usize) !void {
     const w = s.writer;
-    if (s.opts.whitespace != .minified) {
-        if (std.mem.indexOfScalar(u8, str, '\n')) |_| {
-            var lines = std.mem.splitScalar(u8, str, '\n');
-            while (lines.next()) |line| {
-                try w.writeAll("\\\\");
-                try w.writeAll(line);
-                try s.indent(indent_level);
-            }
-        } else {
-            try w.print("\"{f}\"", .{std.zig.fmtString(str)});
+    if (s.opts.whitespace != .minified and isMultiline(str)) {
+        var lines = std.mem.splitScalar(u8, str, '\n');
+        while (lines.next()) |line| {
+            try w.writeAll("\\\\");
+            try w.writeAll(line);
+            try s.indent(indent_level);
         }
     } else {
         try w.print("\"{f}\"", .{std.zig.fmtString(str)});
     }
+}
+
+/// True if `str` has more than one line and can be written without escape
+/// sequences.
+fn isMultiline(str: []const u8) bool {
+    for (str) |c| if (std.ascii.isControl(c) and c != '\t' and c != '\n') return false;
+    return std.mem.findScalar(u8, str, '\n') != null and std.unicode.utf8ValidateSlice(str);
 }
 
 fn serializeArray(
@@ -607,4 +610,23 @@ test "simple struct + skip fields" {
         \\ .c = null,
         \\}
     );
+}
+
+test "strings with newlines" {
+    const multiline = "\ta\n\nb é \\ \"";
+    try testStringify(
+        multiline,
+        .{},
+        "\\\\\ta\n\\\\\n\\\\b é \\ \"\n",
+    );
+    try testStringify(
+        multiline,
+        .{ .whitespace = .minified },
+        "\"\\ta\\n\\nb é \\\\ \\\"\"",
+    );
+
+    // other control bytes and invalid UTF-8 need escape sequences
+    try testStringify("a\r\nb", .{}, "\"a\\r\\nb\"");
+    try testStringify("a\x01\nb", .{}, "\"a\\x01\\nb\"");
+    try testStringify("a\n\xff", .{}, "\"a\\n\\xff\"");
 }
