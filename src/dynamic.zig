@@ -191,9 +191,9 @@ pub fn Dictionary(comptime T: type) type {
                 .dict => {
                     while (fields_it.next()) |entry| : (idx += 1) {
                         if (opts.whitespace == .minified) {
-                            try w.print("\"{s}\":", .{entry.key_ptr.*});
+                            try w.print("\"{f}\":", .{std.zig.fmtString(entry.key_ptr.*)});
                         } else {
-                            try w.print("\"{s}\": ", .{entry.key_ptr.*});
+                            try w.print("\"{f}\": ", .{std.zig.fmtString(entry.key_ptr.*)});
                         }
                         try s.serializeOne(entry.value_ptr.*, indent, depth + 1);
                         if (idx < item_count) {
@@ -277,10 +277,7 @@ pub fn Dictionary(comptime T: type) type {
                     else => return d.unexpected(field_token),
                 }
 
-                const name = blk: {
-                    const raw = field_token.loc.slice(d.src)[1..]; // skip first '"'
-                    break :blk raw[0 .. raw.len - 1]; // skip second '"'
-                };
+                const name = try d.deserializeOne([]const u8, field_token, false);
 
                 const colon = try d.next();
                 if (colon.tag != .colon) return d.unexpected(colon);
@@ -560,4 +557,34 @@ test "roundtrip dynamic" {
     try root.serialize(result, .{}, &aw.writer);
 
     try std.testing.expectEqualStrings(case, aw.written());
+}
+
+test "escapes in keys" {
+    const case =
+        \\{
+        \\    "a\"b": 1,
+        \\    "c\\d\n\x01": 2,
+        \\    "é": 3,
+        \\}
+    ;
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var meta: Deserializer.Meta = .init;
+    const result = try deserializeLeaky(Dictionary(u32), arena, case, &meta, .{});
+    try std.testing.expectEqual(1, result.fields.get("a\"b"));
+    try std.testing.expectEqual(2, result.fields.get("c\\d\n\x01"));
+    try std.testing.expectEqual(3, result.fields.get("é"));
+
+    var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw.deinit();
+    try root.serialize(result, .{}, &aw.writer);
+    try std.testing.expectEqualStrings(case, aw.written());
+
+    try std.testing.expectError(
+        error.DuplicateField,
+        deserializeLeaky(Dictionary(u32), arena, "{ \"a\": 1, \"\\u0061\": 2 }", &meta, .{}),
+    );
 }
