@@ -136,7 +136,29 @@ pub fn init(
 ) error{OutOfMemory}!Ast {
     var p: Parser = .{ .gpa = gpa, .src = src, .options = options };
     defer p.deinit();
-    return p.parse();
+    return p.parse() catch |e| switch (e) {
+        error.OutOfMemory => |oom| return oom,
+        error.InvalidValue => unreachable, // only for 'initValue'
+    };
+}
+
+/// Parses a single value that is embedded in another language, for example a
+/// default value in a Ziggy Schema.
+///
+/// `prev_loc` is the token before the value, parsing starts right after it.
+/// Comments are not allowed. Stops after the value or at the first syntax
+/// error, and sets the end of the root node to where it stopped.
+pub fn initValue(
+    gpa: Allocator,
+    src: [:0]const u8,
+    prev_loc: Loc,
+) error{OutOfMemory}!Ast {
+    var p: Parser = .{ .gpa = gpa, .src = src, .options = .{}, .value_after = prev_loc };
+    defer p.deinit();
+    return p.parse() catch |e| switch (e) {
+        error.OutOfMemory => |oom| return oom,
+        error.InvalidValue => p.finalize(),
+    };
 }
 
 pub fn deinit(ast: Ast, gpa: Allocator) void {
@@ -174,6 +196,8 @@ const Parser = struct {
     gpa: Allocator,
     src: [:0]const u8,
     options: Options,
+    /// Set when parsing a single value, see `initValue`.
+    value_after: ?Loc = null,
     node_idx: u32 = 0,
     nodes: std.ArrayList(Node) = .empty,
     errors: std.ArrayList(Error) = .empty,
@@ -191,8 +215,12 @@ const Parser = struct {
         p.meta.deinit(p.gpa);
     }
 
-    fn parse(p: *Parser) error{OutOfMemory}!Ast {
+    fn parse(p: *Parser) error{ OutOfMemory, InvalidValue }!Ast {
         p.tokenizer = .init(p.options.delimiter);
+        if (p.value_after) |prev| {
+            p.tokenizer.idx = prev.end;
+            p.tok.loc = prev;
+        }
         try p.meta.append(p.gpa, .{});
         try p.nodes.append(p.gpa, .{
             .tag = .root,
@@ -201,6 +229,7 @@ const Parser = struct {
         });
 
         try p.consume();
+        if (p.value_after != null) try p.beginValue();
         parse: switch (p.cur().tag) {
             .root => if (p.curIsEmpty()) switch (p.tok.tag) {
                 .identifier => switch (p.peek()) {
@@ -231,6 +260,7 @@ const Parser = struct {
                     return p.finalize();
                 },
                 else => {
+                    if (p.value_after != null) return p.finalize();
                     try p.err(.{
                         .tag = .unexpected_token,
                         .main_location = p.tok.loc,
@@ -294,8 +324,8 @@ const Parser = struct {
                             };
                         }
                         p.cur().loc.end = p.tok.loc.end;
-                        try p.consume();
                         p.up();
+                        try p.consume();
                         continue :parse p.cur().tag;
                     },
                     .eof, .eod => {
@@ -436,8 +466,8 @@ const Parser = struct {
                     .rsb => {
                         if (p.tok.tag == .comma) try p.consume() else p.cur().tag = .array_h;
                         p.cur().loc.end = p.tok.loc.end;
-                        try p.consume();
                         p.up();
+                        try p.consume();
                         continue :parse p.cur().tag;
                     },
                     .eod, .eof => {
@@ -483,14 +513,18 @@ const Parser = struct {
                 try p.beginValue();
                 continue :parse p.cur().tag;
             } else {
-                if (p.tok.tag == .rp) try p.consume() else {
+                if (p.tok.tag == .rp) {
+                    p.cur().loc.end = p.tok.loc.end;
+                    p.up();
+                    try p.consume();
+                } else {
                     try p.err(.{
                         .tag = .{ .missing_token = "')' after union value" },
                         .main_location = p.prev_loc,
                     });
+                    p.cur().loc.end = p.prev_loc.end;
+                    p.up();
                 }
-                p.cur().loc.end = p.prev_loc.end;
-                p.up();
                 continue :parse p.cur().tag;
             },
             .bytes_no_escapes,
@@ -701,16 +735,21 @@ const Parser = struct {
         return p.node_idx == p.nodes.items.len - 1;
     }
 
-    fn consume(p: *Parser) error{OutOfMemory}!void {
+    fn consume(p: *Parser) error{ OutOfMemory, InvalidValue }!void {
         assert(p.tok.tag != .eof);
         assert(p.tok.tag != .eod);
         p.prev_loc = p.tok.loc;
-        p.tok = p.tokenizer.next(p.src, true);
+        if (p.value_after != null and p.node_idx == 0 and !p.curIsEmpty()) {
+            // the value is complete, what follows it is not Ziggy
+            p.tok = .{ .tag = .eod, .loc = .{ .start = p.tok.loc.end, .end = p.tok.loc.end } };
+            return;
+        }
+        p.tok = p.tokenizer.next(p.src, p.value_after == null);
         retry: switch (p.tok.tag) {
             else => {},
             .invalid_control => {
                 try p.err(.{ .tag = .invalid_control, .main_location = p.tok.loc });
-                p.tok = p.tokenizer.next(p.src, true);
+                p.tok = p.tokenizer.next(p.src, p.value_after == null);
                 continue :retry p.tok.tag;
             },
             .bytes_escapes_or_invalid, .bytes_line_invalid, .comment_line => {
@@ -739,7 +778,7 @@ const Parser = struct {
 
     fn peek(p: *Parser) Token.Tag {
         var t = p.tokenizer;
-        return t.next(p.src, true).tag;
+        return t.next(p.src, p.value_after == null).tag;
     }
 
     fn addChild(p: *Parser, tag: Node.Tag) !void {
@@ -768,7 +807,7 @@ const Parser = struct {
         p.node_idx = p.cur().parent_idx;
     }
 
-    fn err(p: *Parser, e: Error) error{OutOfMemory}!void {
+    fn err(p: *Parser, e: Error) error{ OutOfMemory, InvalidValue }!void {
         // log.debug("err: {any}", .{e});
         switch (e.tag) {
             .wrong_field_separator,
@@ -783,15 +822,16 @@ const Parser = struct {
             => p.has_syntax_errors = true,
         }
         try p.errors.append(p.gpa, e);
+        if (p.value_after != null and p.has_syntax_errors) return error.InvalidValue;
     }
 
-    fn finalize(p: *Parser) !Ast {
+    fn finalize(p: *Parser) error{OutOfMemory}!Ast {
         switch (p.tok.tag) {
             .eof, .eod => {},
-            else => try p.err(.{
+            else => if (p.value_after == null) p.err(.{
                 .tag = .unexpected_token,
                 .main_location = p.tok.loc,
-            }),
+            }) catch return error.OutOfMemory,
         }
 
         while (true) {
@@ -961,6 +1001,7 @@ fn renderComments(
     r: *Renderer,
     w: *Writer,
 ) !void {
+    if (r.is_value) return; // no comments, and we must not look past the value
     var t: Tokenizer = .{ .idx = last_end, .delimiter = .none, .lines = 0 };
     var tok = t.next(src, false);
     var first = true;
@@ -1006,6 +1047,7 @@ const Renderer = struct {
     w: *Writer,
     src: [:0]const u8,
     mode: root.RenderMode,
+    is_value: bool,
     // used for syntax-highlighting in the terminal
     ansi_style: ansi.style.Style = .{},
 
@@ -1215,28 +1257,46 @@ const Renderer = struct {
 ///
 /// Asserts that `ast.has_syntax_errors` is false.
 pub fn render(ast: Ast, src: [:0]const u8, mode: root.RenderMode, w: *Writer) Writer.Error!void {
+    return ast.renderInner(src, mode, null, w);
+}
+
+/// Renders a value parsed with `initValue`, starting in the middle of a line
+/// that is indented by `indent` levels.
+pub fn renderValue(ast: Ast, src: [:0]const u8, indent: u32, w: *Writer) Writer.Error!void {
+    return ast.renderInner(src, .plain, indent, w);
+}
+
+fn renderInner(
+    ast: Ast,
+    src: [:0]const u8,
+    mode: root.RenderMode,
+    // null = not a value
+    value_indent: ?u32,
+    w: *Writer,
+) Writer.Error!void {
     assert(!ast.has_syntax_errors);
 
     var r: Renderer = .{
         .w = w,
         .src = src,
         .mode = mode,
+        .is_value = value_indent != null,
     };
 
     defer r.done();
 
     const nodes = ast.nodes;
 
-    if (ast.nodes[0].loc.start != 0) {
+    if (!r.is_value and ast.nodes[0].loc.start != 0) {
         try w.writeAll(src[0..ast.nodes[0].loc.start]);
         try w.writeAll("\n");
     }
 
     var next_fixup: ?Fixup = ast.nextFixup(0);
     var it: Iterator = .{ .nodes = nodes };
-    var indent: u32 = 0;
+    var indent: u32 = value_indent orelse 0;
     var array_start = false;
-    var at_newline = true;
+    var at_newline = !r.is_value;
     try renderComments(&at_newline, indent, 0, src, &r, w);
     while (true) {
         const ev = it.next();
@@ -1497,12 +1557,51 @@ pub fn render(ast: Ast, src: [:0]const u8, mode: root.RenderMode, w: *Writer) Wr
                 },
             },
             .done => {
+                if (r.is_value) {
+                    if (at_newline) try w.splatByteAll(' ', indent * 4);
+                    return;
+                }
                 try w.writeAll("\n");
                 if (ast.delimiter != .none) {
                     try w.writeAll(src[ast.nodes[0].loc.end..]);
                 }
                 return;
             },
+        }
+    }
+}
+
+test "embedded value" {
+    const cases: []const [3][]const u8 = &.{
+        // source, value, error
+        .{ "= 5\r\n}", "5", "" },
+        .{ "=.foo, bar", ".foo", "" },
+        .{ "= .a(.b( 1 )) x", ".a(.b( 1 ))", "" },
+        .{ "= .{ .a = [1, 2], } \x01", ".{ .a = [1, 2], }", "" },
+        .{ "= {\"a\": \"b\"} \"\\q\"", "{\"a\": \"b\"}", "" },
+        .{ "= \\\\foo\n }", "\\\\foo", "" },
+        .{ "= \"\\q\"}", "\"\\q\"", "invalid escape sequence" },
+        .{ "= ", "", "missing following value" },
+        .{ "= , .a = 1", "", "missing following value" },
+        .{ "= foo, .a = 1", "", "unexpected token" },
+        .{ "= .a(1, .a = 1", ".a(1", "missing token: ')' after union value" },
+        .{ "= // foo\n 1", "", "missing following value" },
+    };
+
+    const gpa = std.testing.allocator;
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case[0]});
+        const src = try gpa.dupeSentinel(u8, case[0], 0);
+        defer gpa.free(src);
+        const ast = try Ast.initValue(gpa, src, .{ .start = 0, .end = 1 });
+        defer ast.deinit(gpa);
+
+        const value = src[1..ast.nodes[0].loc.end];
+        try std.testing.expectEqualStrings(case[1], std.mem.trim(u8, value, " \n"));
+        if (case[2].len == 0) {
+            try std.testing.expectEqual(0, ast.errors.len);
+        } else {
+            try std.testing.expectFmt(case[2], "{f}", .{ast.errors[0].tag});
         }
     }
 }
