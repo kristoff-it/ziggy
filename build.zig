@@ -396,6 +396,27 @@ pub fn setupTestStep(
         }
     }
 
+    // fmt - stdin
+    {
+        const cases: []const struct { []const u8, []const u8, []const u8 } = &.{
+            .{ "--stdin", "1\n", "1\n" },
+            .{ "--stdin", "1", "1\n" },
+            .{ "--stdin", "// c\n", "// c\n" },
+            .{ "--stdin", "", "" },
+            .{ "--stdin-schema", "$ = int\n", "$ = int\n" },
+            .{ "--stdin-supermd", "---\n.a = 1,\n---\nbody\n", "---\n.a = 1,\n---\nbody\n" },
+            .{ "--stdin-supermd", "---\n.a = 1,\n---\nbody", "---\n.a = 1,\n---\nbody" },
+        };
+        for (cases) |case| {
+            const flag, const input, const output = case;
+            const run_cli = b.addRunArtifact(cli_exe);
+            run_cli.addArgs(&.{ "fmt", flag });
+            run_cli.setStdIn(.{ .bytes = input });
+            run_cli.expectStdOutEqual(output);
+            test_step.dependOn(&run_cli.step);
+        }
+    }
+
     // errors - type driven
     {
         const base_path = b.pathJoin(&.{ "tests", "ziggy", "type-driven", "errors" });

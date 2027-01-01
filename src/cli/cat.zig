@@ -141,7 +141,7 @@ pub fn catZiggy(
     }
 
     if (ast.has_syntax_errors) return error.Syntax;
-    return std.fmt.allocPrint(gpa, "{f}\n", .{ast.fmt(src, rm)});
+    return std.fmt.allocPrint(gpa, "{f}", .{ast.fmt(src, rm)});
 }
 
 fn catSchema(

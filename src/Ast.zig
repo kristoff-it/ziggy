@@ -1498,7 +1498,7 @@ pub fn render(ast: Ast, src: [:0]const u8, mode: root.RenderMode, w: *Writer) Wr
                 },
             },
             .done => {
-                try w.writeAll("\n");
+                if (!at_newline) try w.writeAll("\n");
                 if (ast.delimiter != .none) {
                     try w.writeAll(src[ast.nodes[0].loc.end..]);
                 }
@@ -1734,4 +1734,21 @@ test "syntax error" {
     const ast = try Ast.init(std.testing.allocator, case, .{});
     defer ast.deinit(std.testing.allocator);
     try std.testing.expectFmt(case, "{f}", .{ast.fmt(case, .plain)});
+}
+
+test "fmt - newline at the end" {
+    const cases: []const struct { [:0]const u8, []const u8 } = &.{
+        .{ "", "" },
+        .{ "\n\n", "" },
+        .{ "1", "1\n" },
+        .{ "1\n\n", "1\n" },
+        .{ "// c", "// c\n" },
+        .{ "1 // c\n", "1 // c\n" },
+        .{ ".a = 1,\n", ".a = 1,\n" },
+    };
+    for (cases) |case| {
+        const ast = try Ast.init(std.testing.allocator, case[0], .{});
+        defer ast.deinit(std.testing.allocator);
+        try std.testing.expectFmt(case[1], "{f}", .{ast.fmt(case[0], .plain)});
+    }
 }

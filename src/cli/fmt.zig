@@ -245,7 +245,7 @@ pub fn fmtSuperMD(
 
     if (ast.has_syntax_errors) return error.Syntax;
 
-    return std.fmt.allocPrint(gpa, "{f}\n", .{ast.fmt(src, .plain)});
+    return std.fmt.allocPrint(gpa, "{f}", .{ast.fmt(src, .plain)});
 }
 
 pub fn fmtZiggy(
@@ -273,7 +273,7 @@ pub fn fmtZiggy(
 
     if (ast.has_syntax_errors) return error.Syntax;
 
-    return std.fmt.allocPrint(gpa, "{f}\n", .{ast.fmt(src, .plain)});
+    return std.fmt.allocPrint(gpa, "{f}", .{ast.fmt(src, .plain)});
 }
 
 fn fmtSchema(

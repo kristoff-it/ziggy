@@ -1582,11 +1582,12 @@ const Fmt = struct {
             var it = std.mem.tokenizeAny(u8, expr_src, " \t\r\n");
             while (it.next()) |tok| try w.writeAll(tok);
             const next_idx = f.nodes[1].next_idx;
+            try w.writeAll("\n");
             if (next_idx == 0) return;
+            try w.writeAll("\n");
             break :blk next_idx;
         } else 1;
 
-        try w.writeAll("\n\n");
         var indent: u32 = 0;
         var direction: enum { enter, leave } = .enter;
         container: while (container_idx != 0) {
