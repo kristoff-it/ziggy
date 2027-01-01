@@ -333,8 +333,7 @@ pub fn @"textDocument/completion"(
     log.debug("resolved scope {} node {t} [{s}]", .{ resolved.scope_idx, ziggy_node.tag, ziggy_node.loc.slice(doc.src) });
 
     outer: switch (ziggy_node.tag) {
-        else => unreachable,
-        .root, .null, .integer, .float, .bytes_no_escapes, .bytes_escapes_or_invalid, .bytes_multiline, .bool => return null,
+        else => return null,
         .array_h, .array_v, .array_element => continue :outer .missing_value,
         .struct_field, .dict_field => {
             // TODO: value-side resolution
@@ -412,7 +411,7 @@ pub fn @"textDocument/completion"(
             const value_type = resolved.expr_it.next(schema.src);
             log.debug("missing value of type [{any}]", .{value_type});
             const completions: []const types.completion.Item = switch (value_type.tag) {
-                .any_kw => &.{
+                .any_kw => try arena.dupe(types.completion.Item, &.{
                     .{
                         .label = "<any>",
                         .kind = .Field,
@@ -423,7 +422,7 @@ pub fn @"textDocument/completion"(
                             },
                         },
                     },
-                },
+                }),
                 .bool_kw, .opt_bool_kw => (&[_]types.completion.Item{
                     .{ .label = "null", .kind = .Field },
                     .{ .label = "true", .kind = .Field },
@@ -495,7 +494,7 @@ pub fn @"textDocument/completion"(
                         },
                     }
                 },
-                else => unreachable,
+                else => return null,
             };
 
             return .{ .completion_items = completions };
@@ -647,6 +646,7 @@ pub fn @"textDocument/definition"(
     const doc = self.docs.get(request.textDocument.uri) orelse return null;
     const schema_path = doc.schema_uri orelse return null;
     const schema = self.schemas.get(schema_path).?;
+    if (schema.ast.errors.len > 0) return null;
     const offset = lsp.offsets.positionToIndex(
         doc.src,
         request.position,
@@ -683,6 +683,7 @@ pub fn @"textDocument/hover"(
     const doc = self.docs.get(request.textDocument.uri) orelse return null;
     const schema_path = doc.schema_uri orelse return null;
     const schema = self.schemas.get(schema_path).?;
+    if (schema.ast.errors.len > 0) return null;
     const offset = lsp.offsets.positionToIndex(
         doc.src,
         request.position,

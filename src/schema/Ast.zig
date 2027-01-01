@@ -2472,6 +2472,21 @@ pub const ResolvedOffset = struct {
     ziggy_idx: u32,
 };
 
+/// Returns the value of a field, array element or union. Where the document is
+/// incomplete the node can be missing, then the result is an empty one at the
+/// end of its parent.
+fn valueNode(ziggy_ast: ZiggyAst, parent_idx: u32) ZiggyAst.Node {
+    const nodes = ziggy_ast.nodes;
+    const idx = parent_idx + 1;
+    if (idx < nodes.len and nodes[idx].parent_idx == parent_idx) return nodes[idx];
+    const end = nodes[parent_idx].loc.end;
+    return .{
+        .tag = .missing_value,
+        .parent_idx = parent_idx,
+        .loc = .{ .start = end, .end = end },
+    };
+}
+
 /// Resolves an offset in a Ziggy document to a corresponding schema node, which
 /// can then be used for providing documentation, goto definition, etc.
 /// Returns `null` in case of resolution failure, which can happen if the Ziggy
@@ -2486,6 +2501,7 @@ pub fn resolveZiggyOffset(
     ziggy_offset: u32,
 ) ?ResolvedOffset {
     assert(schema_ast.errors.len == 0);
+    if (ziggy_ast.nodes.len == 1) return null; // empty document
 
     var scope_idx: u32 = 0;
     var type_expr_idx: u32 = 2; // root_expr
@@ -2536,7 +2552,7 @@ pub fn resolveZiggyOffset(
 
                         if (ch.loc.start <= ziggy_offset and ch.loc.end > ziggy_offset) {
                             const value_idx = child_idx + 1;
-                            const value = ziggy_ast.nodes[value_idx];
+                            const value = valueNode(ziggy_ast, child_idx);
                             // if (value.tag == .missing_value) return .{
                             //     .scope_idx = scope_idx,
                             //     .field_expr_idx = type_expr_idx,
@@ -2628,7 +2644,7 @@ pub fn resolveZiggyOffset(
 
                                         log.debug("resolve: field name: {s}\n", .{name});
                                         const schema_field = schema_ast.scopes.get(container_idx).?.fields.get(name) orelse return null;
-                                        const value = ziggy_ast.nodes[field_idx + 1];
+                                        const value = valueNode(ziggy_ast, field_idx);
 
                                         // is the offset in the field or in the value?
                                         if (value.loc.start <= ziggy_offset and ch.loc.end > ziggy_offset) {
@@ -2693,7 +2709,7 @@ pub fn resolveZiggyOffset(
                             const schema_field = schema_ast.scopes.get(container_idx).?.fields.get(name) orelse return null;
 
                             // is the offset in the field or in the value?
-                            const value = ziggy_ast.nodes[ziggy_idx + 1];
+                            const value = valueNode(ziggy_ast, ziggy_idx);
                             if (value.loc.start <= ziggy_offset and ziggy_node.loc.end > ziggy_offset) {
                                 if (value.tag == .missing_value) return .{
                                     .scope_idx = scope_idx,
@@ -2704,6 +2720,7 @@ pub fn resolveZiggyOffset(
                                 };
 
                                 log.debug("union value hit [{s}]", .{schema_field.loc.slice(schema_src)});
+                                if (schema_ast.fieldTypeExpr(schema_field.idx) == null) return null;
 
                                 ziggy_idx += 1;
                                 ziggy_node = value;
@@ -2748,7 +2765,7 @@ pub fn resolveZiggyOffset(
 
                             if (ch.loc.start <= ziggy_offset and ch.loc.end > ziggy_offset) {
                                 // is the offset in the field or in the value?
-                                const value = ziggy_ast.nodes[field_idx + 1];
+                                const value = valueNode(ziggy_ast, field_idx);
                                 if (value.loc.start <= ziggy_offset and ch.loc.end > ziggy_offset) {
                                     if (value.tag == .missing_value) return .{
                                         .scope_idx = scope_idx,
@@ -4140,4 +4157,47 @@ test "validate required fields when the document is empty" {
     try std.testing.expectEqual(1, errors.len);
     try std.testing.expect(errors[0].tag == .missing_field);
     try std.testing.expectEqualStrings("a", errors[0].tag.missing_field);
+}
+
+test "resolve every offset in incomplete documents" {
+    const schema_src =
+        \\$ = Root
+        \\struct Root { m: {:}Card, l: []Card, c: ?Card, k: Kind, x: any }
+        \\struct Card { title: bytes, k: ?Kind }
+        \\union Kind { a: int, b: []Card, c }
+    ;
+    const docs: []const []const u8 = &.{
+        \\.m = { "a": .{ .title = "x" }, "b": .{ } },
+        \\.x = .{ .q = 1 },
+        ,
+        \\.l = [ .{ .title = "x", .k = .a(1) }, ],
+        \\.k = .b([.{ .k = null }]),
+        ,
+        \\.{ .c = .{ "title": 1 }, .x = [ ], .k = .c(1) }
+        ,
+        "// comment",
+    };
+
+    const gpa = std.testing.allocator;
+    const schema_ast: Ast = try .init(gpa, schema_src);
+    defer schema_ast.deinit(gpa);
+    try std.testing.expectEqual(0, schema_ast.errors.len);
+
+    for (docs) |doc| for (0..doc.len + 1) |len| {
+        const src = try gpa.dupeSentinel(u8, doc[0..len], 0);
+        defer gpa.free(src);
+        const ast: ZiggyAst = try .init(gpa, src, .{});
+        defer ast.deinit(gpa);
+        for (0..len + 1) |offset| {
+            _ = schema_ast.resolveZiggyOffset(schema_src, ast, src, @intCast(offset));
+        }
+    };
+
+    // a field is found before its value is there
+    const src = ".m = { \"a\": .{ .title";
+    const ast: ZiggyAst = try .init(gpa, src, .{});
+    defer ast.deinit(gpa);
+    const resolved = schema_ast.resolveZiggyOffset(schema_src, ast, src, src.len - 1).?;
+    const field = schema_ast.nodes[resolved.field_idx];
+    try std.testing.expectEqualStrings("title: bytes,", field.loc.slice(schema_src));
 }

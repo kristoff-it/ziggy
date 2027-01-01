@@ -501,6 +501,57 @@ pub fn setupTestStep(
         }
     }
 
+    // lsp - requests at every offset of incomplete documents
+    {
+        const schema =
+            \\$ = Root
+            \\struct Root { m: {:}Card, l: []Card, k: Kind, x: any }
+            \\struct Card { title: bytes, k: ?Kind }
+            \\union Kind { a: int, b: []Card, c }
+        ;
+        const docs: []const []const u8 = &.{
+            \\.m = { "a": .{ .title = "x" }, "b": .{ } }, .x = [ ],
+            ,
+            \\.l = [ .{ .k = .a(1) }, ], .k = .b([.{ .k = null }]),
+            ,
+        };
+
+        var in: std.Io.Writer.Allocating = .init(b.allocator);
+        try lspMessage(&in.writer, .{ .id = 0, .method = "initialize", .params = .{
+            .capabilities = .{},
+        } });
+        try lspMessage(&in.writer, .{ .method = "initialized", .params = .{} });
+        // the last round has a schema with an error
+        for ([_][]const u8{ schema, schema ++ schema }, 0..) |schema_src, round| {
+            try lspOpen(&in.writer, b.fmt("file:///test/{}.ziggy-schema", .{round}), "ziggy-schema", schema_src);
+            for (docs) |doc| for (0..doc.len + 1) |len| {
+                const uri = b.fmt("file:///test/{}.ziggy", .{round});
+                try lspOpen(&in.writer, uri, "ziggy", doc[0..len]);
+                for ([_][]const u8{ "hover", "definition", "completion" }) |request| {
+                    for (0..len + 1) |offset| try lspMessage(&in.writer, .{
+                        .id = 1,
+                        .method = b.fmt("textDocument/{s}", .{request}),
+                        .params = .{
+                            .textDocument = .{ .uri = uri },
+                            .position = .{ .line = 0, .character = offset },
+                        },
+                    });
+                }
+            };
+        }
+        try lspMessage(&in.writer, .{ .id = 2, .method = "shutdown" });
+        try lspMessage(&in.writer, .{ .method = "exit" });
+
+        const run_cli = b.addRunArtifact(cli_exe);
+        run_cli.setName("ziggy lsp");
+        run_cli.addArg("lsp");
+        run_cli.setStdIn(.{ .bytes = in.written() });
+        // log to stderr
+        run_cli.setEnvironmentVariable("XDG_CACHE_HOME", "/dev/null");
+        run_cli.expectExitCode(0);
+        test_step.dependOn(&run_cli.step);
+    }
+
     // JSONTestSuite
     const jsontestsuite = b.option(bool, "jsontestsuite", "Include JSONTestSuite in tests") orelse false;
     if (jsontestsuite) if (b.lazyDependency("jsontestsuite", .{})) |jsontestsuite_dep| {
@@ -540,6 +591,26 @@ pub fn setupTestStep(
     };
 
     return test_step;
+}
+
+fn lspOpen(w: *std.Io.Writer, uri: []const u8, language: []const u8, text: []const u8) !void {
+    try lspMessage(w, .{ .method = "textDocument/didOpen", .params = .{ .textDocument = .{
+        .uri = uri,
+        .languageId = language,
+        .version = 1,
+        .text = text,
+    } } });
+}
+
+fn lspMessage(w: *std.Io.Writer, message: anytype) !void {
+    var buf: [1024]u8 = undefined;
+    const json = try std.fmt.bufPrint(&buf, "{f}", .{std.json.fmt(message, .{})});
+    const version = "{\"jsonrpc\":\"2.0\",";
+    try w.print("Content-Length: {}\r\n\r\n{s}{s}", .{
+        version.len + json.len - 1,
+        version,
+        json[1..],
+    });
 }
 
 pub fn setupFuzzStep(
