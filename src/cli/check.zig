@@ -76,6 +76,10 @@ fn checkDir(
                     const file_path = try std.fs.path.join(gpa, &.{ path, item.path });
                     g.async(io, checkSmdFile, .{ io, gpa, any_error, cmd, file_path });
                 }
+                if (std.mem.endsWith(u8, item.basename, ".ziggy-schema")) {
+                    const file_path = try std.fs.path.join(gpa, &.{ path, item.path });
+                    g.async(io, checkSchemaFile, .{ io, gpa, any_error, file_path });
+                }
             },
             else => {},
         }
@@ -462,7 +466,7 @@ pub const Command = struct {
             \\Check input paths for schema coherence.
             \\
             \\If PATH is a directory, it will be searched recursively
-            \\for Ziggy and SuperMD Documents.
+            \\for Ziggy and SuperMD Documents, and for Ziggy Schemas.
             \\
             \\NOTE: SuperMD support is temporary until a dedicated
             \\      CLI tool is created.
@@ -479,8 +483,8 @@ pub const Command = struct {
             \\  2. Schema file named '.ziggy-schema' in the same
             \\     directory, or any directory above (closest wins).
             \\
-            \\If PATH is a Ziggy Schema, the schema itself is checked and
-            \\'--schema' has no effect on it.
+            \\Ziggy Schemas are checked by themselves, '--schema' has no
+            \\effect on them.
             \\
             \\Documents that contain syntax errors, that do not match
             \\their schema or for which there is no matching schema, and

@@ -401,13 +401,20 @@ pub fn setupTestStep(
         const files = b.addWriteFiles();
         _ = files.add("good.ziggy-schema", "$ = Foo\nstruct Foo {}\n");
         _ = files.add("bad.ziggy-schema", "$ = Foo\n");
+        _ = files.add("good/a.ziggy-schema", "$ = int\n");
+        _ = files.add("good/a.ziggy", "1\n");
+        _ = files.add("both/good.ziggy-schema", "$ = int\n");
+        _ = files.add("both/bad.ziggy-schema", "$ = Foo\n");
 
         const bad = "bad.ziggy-schema:1:5 undeclared identifier\n";
+        const sep = std.fs.path.sep_str;
         const cases: []const struct { []const []const u8, []const u8 } = &.{
             .{ &.{"good.ziggy-schema"}, "" },
             .{ &.{"bad.ziggy-schema"}, bad },
             .{ &.{ "good.ziggy-schema", "bad.ziggy-schema" }, bad },
             .{ &.{ "--schema=good.ziggy-schema", "bad.ziggy-schema" }, bad },
+            .{ &.{"good"}, "" },
+            .{ &.{"both"}, "both" ++ sep ++ bad },
         };
         for (cases) |case| {
             const args, const output = case;
