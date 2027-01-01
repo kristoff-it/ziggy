@@ -22,21 +22,9 @@ pub fn run(io: Io, gpa: Allocator, args: []const []const u8) !void {
                 0,
             ) catch |err| fatal("unable to read '{s}': {t}", .{ p.path, err });
 
-            const ast = ziggy.schema.Ast.init(gpa, src) catch oom();
-            if (ast.errors.len > 0) {
-                for (ast.errors) |err| {
-                    const sel = err.main_location.getSelection(src);
-                    std.debug.print("{s}:{}:{} {f}\n", .{
-                        p.path,
-                        sel.start.line,
-                        sel.start.col,
-                        err.tag,
-                    });
-                }
-                fatal("provided schema file contains parsing errors", .{});
-            }
             p.src = src;
-            p.ast = ast;
+            p.ast = parseSchema(gpa, p.path, src) orelse
+                fatal("provided schema file contains parsing errors", .{});
         },
     }
 
@@ -47,6 +35,8 @@ pub fn run(io: Io, gpa: Allocator, args: []const []const u8) !void {
                 error.NotDir, error.AccessDenied => {
                     if (std.mem.endsWith(u8, path, ".ziggy")) {
                         checkFile(io, gpa, &any_error, &cmd, try gpa.dupe(u8, path));
+                    } else if (std.mem.endsWith(u8, path, ".ziggy-schema")) {
+                        checkSchemaFile(io, gpa, &any_error, try gpa.dupe(u8, path));
                     } else {
                         checkSmdFile(io, gpa, &any_error, &cmd, try gpa.dupe(u8, path));
                     }
@@ -85,6 +75,10 @@ fn checkDir(
                 if (std.mem.endsWith(u8, item.basename, ".smd")) {
                     const file_path = try std.fs.path.join(gpa, &.{ path, item.path });
                     g.async(io, checkSmdFile, .{ io, gpa, any_error, cmd, file_path });
+                }
+                if (std.mem.endsWith(u8, item.basename, ".ziggy-schema")) {
+                    const file_path = try std.fs.path.join(gpa, &.{ path, item.path });
+                    g.async(io, checkSchemaFile, .{ io, gpa, any_error, file_path });
                 }
             },
             else => {},
@@ -171,19 +165,8 @@ fn checkFileFallible(
                 else => fatal("unable to access schema '{s}': {t}", .{ schema_path, err }),
             };
 
-            const schema_ast = ziggy.schema.Ast.init(arena, schema_src) catch oom();
-            if (schema_ast.errors.len > 0) {
-                for (schema_ast.errors) |err| {
-                    const sel = err.main_location.getSelection(schema_src);
-                    std.debug.print("{s}:{}:{} {f}\n", .{
-                        schema_path,
-                        sel.start.line,
-                        sel.start.col,
-                        err.tag,
-                    });
-                }
+            const schema_ast = parseSchema(arena, schema_path, schema_src) orelse
                 return error.ZiggyInvalid;
-            }
 
             break :blk .{ schema_src, schema_ast };
         },
@@ -294,19 +277,8 @@ fn checkSmdFileFallible(
                 else => fatal("unable to access schema '{s}': {t}", .{ schema_path, err }),
             };
 
-            const schema_ast = ziggy.schema.Ast.init(arena, schema_src) catch oom();
-            if (schema_ast.errors.len > 0) {
-                for (schema_ast.errors) |err| {
-                    const sel = err.main_location.getSelection(schema_src);
-                    std.debug.print("{s}:{}:{} {f}\n", .{
-                        schema_path,
-                        sel.start.line,
-                        sel.start.col,
-                        err.tag,
-                    });
-                }
+            const schema_ast = parseSchema(arena, schema_path, schema_src) orelse
                 return error.ZiggyInvalid;
-            }
 
             break :blk .{ schema_src, schema_ast };
         },
@@ -327,6 +299,47 @@ fn checkSmdFileFallible(
         std.debug.unlockStderr();
         return error.ZiggyInvalid;
     }
+}
+
+fn checkSchemaFile(
+    io: Io,
+    gpa: Allocator,
+    any_error: *std.atomic.Value(bool),
+    path: []const u8,
+) void {
+    defer gpa.free(path);
+    defer _ = check_arena.reset(.retain_capacity);
+    const arena = check_arena.allocator();
+
+    const src = Io.Dir.cwd().readFileAllocOptions(
+        io,
+        path,
+        arena,
+        .limited(ziggy.max_size),
+        .of(u8),
+        0,
+    ) catch |err| fatal("unable to access '{s}': {t}", .{ path, err });
+
+    if (parseSchema(arena, path, src) == null) any_error.store(true, .unordered);
+}
+
+/// Prints the errors of the schema and returns null if there are any.
+fn parseSchema(gpa: Allocator, path: []const u8, src: [:0]const u8) ?ziggy.schema.Ast {
+    const ast = ziggy.schema.Ast.init(gpa, src) catch oom();
+    if (ast.errors.len == 0) return ast;
+
+    _ = std.debug.lockStderr(&.{});
+    defer std.debug.unlockStderr();
+    for (ast.errors) |err| {
+        const sel = err.main_location.getSelection(src);
+        std.debug.print("{s}:{}:{} {f}\n", .{
+            path,
+            sel.start.line,
+            sel.start.col,
+            err.tag,
+        });
+    }
+    return null;
 }
 
 pub const Match = struct {
@@ -369,19 +382,8 @@ fn searchDotSchema(
             else => fatal("unable to access schema '{s}': {t}", .{ path_schema, err }),
         };
 
-        const schema_ast = ziggy.schema.Ast.init(gpa, schema_src) catch oom();
-        if (schema_ast.errors.len > 0) {
-            for (schema_ast.errors) |err| {
-                const sel = err.main_location.getSelection(schema_src);
-                std.debug.print("{s}:{}:{} {f}\n", .{
-                    path_schema,
-                    sel.start.line,
-                    sel.start.col,
-                    err.tag,
-                });
-            }
+        const schema_ast = parseSchema(gpa, path_schema, schema_src) orelse
             fatal("found parsing errors in a dot ziggy schema file", .{});
-        }
 
         gop.value_ptr.* = .{ .src = schema_src, .ast = schema_ast };
         return gop.value_ptr.*.?;
@@ -464,7 +466,7 @@ pub const Command = struct {
             \\Check input paths for schema coherence.
             \\
             \\If PATH is a directory, it will be searched recursively
-            \\for Ziggy and SuperMD Documents.
+            \\for Ziggy and SuperMD Documents, and for Ziggy Schemas.
             \\
             \\NOTE: SuperMD support is temporary until a dedicated
             \\      CLI tool is created.
@@ -481,9 +483,12 @@ pub const Command = struct {
             \\  2. Schema file named '.ziggy-schema' in the same
             \\     directory, or any directory above (closest wins).
             \\
+            \\Ziggy Schemas are checked by themselves, '--schema' has no
+            \\effect on them.
+            \\
             \\Documents that contain syntax errors, that do not match
-            \\their schema or for which there is no matching schema,
-            \\will cause a non-zero exit code.
+            \\their schema or for which there is no matching schema, and
+            \\schemas that contain errors will cause a non-zero exit code.
             \\
             \\Options:
             \\--schema PATH    Override schema detection and use the
