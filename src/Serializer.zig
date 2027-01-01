@@ -211,7 +211,7 @@ fn serializeStructInner(
     const field_count = blk: {
         var c: usize = 0;
         outer: inline for (info.field_names, info.field_types, 0..) |field_name, field_type, idx| {
-            @setEvalBranchQuota(1000);
+            @setEvalBranchQuota(100000);
             const e: FE = @enumFromInt(idx);
             inline for (skip_fields) |sf| {
                 if (sf == e) continue :outer;
@@ -229,7 +229,7 @@ fn serializeStructInner(
     if (info.field_names.len > 0) {
         var print_idx: usize = 1;
         blk: {
-            @setEvalBranchQuota(1000);
+            @setEvalBranchQuota(100000);
             const z: FE = @enumFromInt(0);
             inline for (skip_fields) |sf| {
                 if (sf == z) break :blk;

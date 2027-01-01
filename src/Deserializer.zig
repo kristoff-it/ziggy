@@ -623,7 +623,7 @@ pub fn deserializeOne(d: *const Deserializer, T: type, first: Token, top_lvl: bo
                     if (comptime std.mem.indexOfScalar(
                         std.meta.FieldEnum(T),
                         skip_fields,
-                        std.meta.stringToEnum(std.meta.FieldEnum(T), f_name).?,
+                        @enumFromInt(idx),
                     ) != null) return d.unknownField(field_token);
 
                     // We skip seen fields to optimize the happy path
@@ -797,7 +797,7 @@ inline fn deserializeDict(
             if (comptime std.mem.indexOfScalar(
                 std.meta.FieldEnum(T),
                 skip_fields,
-                std.meta.stringToEnum(std.meta.FieldEnum(T), f_name).?,
+                @enumFromInt(idx),
             ) != null) return d.unknownField(field_token);
 
             // We skip seen fields to optimize the happy path
