@@ -483,8 +483,13 @@ const Parser = struct {
                         },
                     }
                 } else {
-                    switch (p.tok.tag) {
+                    decl: switch (p.tok.tag) {
                         .eof => return p.finalize(),
+                        .doc_comment_line => {
+                            p.setDocs(p.tok.loc);
+                            while (p.tok.tag == .doc_comment_line) : (p.consume()) {}
+                            continue :decl p.tok.tag;
+                        },
                         .struct_kw => {
                             try p.addChild(.@"struct");
                             continue :parse .@"struct";
@@ -1131,12 +1136,13 @@ const Parser = struct {
     }
 
     fn rejectDocs(p: *Parser) !void {
-        if (p.docs_offset == 0) return;
+        const offset = p.popDocs();
+        if (offset == 0) return;
         try p.err(.{
             .tag = .unbound_docs,
             .main_location = .{
-                .start = p.docs_offset - 1,
-                .end = p.docs_offset + 2,
+                .start = offset - 1,
+                .end = offset + 2,
             },
         });
     }
@@ -1150,13 +1156,7 @@ const Parser = struct {
         }
         assert(p.meta.items.len == 1);
 
-        if (p.docs_offset != 0) try p.err(.{
-            .tag = .unbound_docs,
-            .main_location = .{
-                .start = p.docs_offset - 1,
-                .end = p.docs_offset + 2,
-            },
-        });
+        try p.rejectDocs();
 
         if (!p.has_syntax_errors) try p.validateIdentifiers();
 
@@ -2968,6 +2968,108 @@ test "docs" {
     errdefer std.debug.print("errors: {any}\n\n nodes: {any}\n\n", .{ ast.errors, ast.nodes });
     try std.testing.expectEqual(0, ast.errors.len);
     try std.testing.expectFmt(case, "{f}", .{ast.fmt(case)});
+}
+
+test "docs on every top-level declaration" {
+    const case =
+        \\$ = Root
+        \\
+        \\/// docs above root
+        \\struct Root {
+        \\    kind: Kind,
+        \\    empty: Empty,
+        \\}
+        \\
+        \\/// docs above kind 1
+        \\/// docs above kind 2
+        \\union Kind {
+        \\    a,
+        \\}
+        \\
+        \\struct Undocumented {
+        \\    /// docs above field
+        \\    a: int,
+        \\}
+        \\
+        \\/// docs above empty
+        \\struct Empty {}
+        \\
+        \\/// docs above last
+        \\struct Last {
+        \\    a: int,
+        \\}
+        \\
+    ;
+
+    const ast = try Ast.init(std.testing.allocator, case);
+    defer ast.deinit(std.testing.allocator);
+
+    errdefer std.debug.print("errors: {any}\n\n nodes: {any}\n\n", .{ ast.errors, ast.nodes });
+    try std.testing.expectEqual(0, ast.errors.len);
+    try std.testing.expectFmt(case, "{f}", .{ast.fmt(case)});
+
+    const types = ast.scopes.get(0).?.types;
+    try std.testing.expectEqual(0, ast.nodes[types.get("Undocumented").?].docs_offset);
+
+    var out: Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try collectDocs(case, ast.nodes[types.get("Kind").?].docs_offset, &out.writer);
+    try std.testing.expectEqualStrings("docs above kind 1\ndocs above kind 2\n", out.written());
+}
+
+test "unbound docs" {
+    const cases: []const [:0]const u8 = &.{
+        // end of file
+        \\$ = Root
+        \\
+        \\struct Root {
+        \\    a: int,
+        \\}
+        \\
+        \\/// unbound
+        ,
+        // end of container, the docs must not carry over to the next declaration
+        \\$ = Root
+        \\
+        \\struct Root {
+        \\    a: int,
+        \\    /// unbound
+        \\}
+        \\
+        \\/// second
+        \\struct Second {
+        \\    a: int,
+        \\}
+        ,
+        \\$ = Root
+        \\
+        \\struct Root {
+        \\    a: int,
+        \\
+        \\    struct First {
+        \\        a: int,
+        \\        /// unbound
+        \\    }
+        \\
+        \\    /// second
+        \\    struct Second {
+        \\        a: int,
+        \\    }
+        \\}
+    };
+
+    for (cases) |case| {
+        const ast = try Ast.init(std.testing.allocator, case);
+        defer ast.deinit(std.testing.allocator);
+
+        errdefer std.debug.print("case:\n{s}\n\nerrors: {any}\n\n", .{ case, ast.errors });
+        try std.testing.expectEqual(1, ast.errors.len);
+        try std.testing.expect(ast.errors[0].tag == .unbound_docs);
+        try std.testing.expectEqual(
+            std.mem.indexOf(u8, case, "/// unbound").?,
+            ast.errors[0].main_location.start,
+        );
+    }
 }
 
 test "nesting" {
