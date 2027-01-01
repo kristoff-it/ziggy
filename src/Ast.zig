@@ -469,8 +469,8 @@ const Parser = struct {
                 // missing commas are handled by the container
                 p.cur().loc.end = if (p.tok.tag == .comma)
                     p.tok.loc.end
-                else if (p.prev_loc.end < p.tok.loc.start)
-                    p.tok.loc.end
+                else if (p.prev_loc.end < p.cur().loc.start)
+                    p.tok.loc.end // missing value
                 else
                     p.prev_loc.end;
 
@@ -1569,6 +1569,14 @@ test "array - basic" {
     const ast = try Ast.init(std.testing.allocator, case, .{});
     defer ast.deinit(std.testing.allocator);
     try std.testing.expectFmt(case, "{f}", .{ast.fmt(case, .plain)});
+}
+
+test "array - space before bracket" {
+    const case = "[[1, 2 ], [ 3\n]]";
+
+    const ast = try Ast.init(std.testing.allocator, case, .{});
+    defer ast.deinit(std.testing.allocator);
+    try std.testing.expectFmt("[[1, 2], [3]]\n", "{f}", .{ast.fmt(case, .plain)});
 }
 
 test "braceless struct - basic" {
