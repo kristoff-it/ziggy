@@ -146,6 +146,7 @@ const State = enum {
     identifier,
     doc_comment_start,
     doc_comment,
+    doc_comment_invalid,
 };
 
 pub fn next(t: *Tokenizer, src: [:0]const u8) Token {
@@ -161,6 +162,12 @@ pub fn next(t: *Tokenizer, src: [:0]const u8) Token {
     state: switch (State.start) {
         .start => switch (src[t.idx]) {
             0 => {
+                if (t.idx != src.len) {
+                    t.idx += 1;
+                    tok.tag = .invalid;
+                    tok.loc.end = t.idx;
+                    return tok;
+                }
                 tok.tag = .eof;
                 tok.loc.start = @intCast(src.len);
                 tok.loc.end = @intCast(src.len);
@@ -364,15 +371,40 @@ pub fn next(t: *Tokenizer, src: [:0]const u8) Token {
         },
         .doc_comment => switch (src[t.idx]) {
             0, '\n' => {
+                if (src[t.idx] == 0 and t.idx != src.len) continue :state .doc_comment_invalid;
                 tok.tag = .doc_comment_line;
                 tok.loc.end = t.idx;
                 t.idx += @intFromBool(src[t.idx] != 0);
                 return tok;
             },
-            else => {
+            '\r' => {
+                if (src[t.idx + 1] != '\n') continue :state .doc_comment_invalid;
                 t.idx += 1;
                 continue :state .doc_comment;
             },
+            // All other control bytes except '\t'.
+            0x1...'\t' - 1, '\n' + 1...'\r' - 1, '\r' + 1...0x1f => {
+                continue :state .doc_comment_invalid;
+            },
+            else => |byte| {
+                const len = std.unicode.utf8ByteSequenceLength(byte) catch {
+                    continue :state .doc_comment_invalid;
+                };
+                if (src.len - t.idx < len or
+                    !std.unicode.utf8ValidateSlice(src[t.idx..][0..len]))
+                {
+                    continue :state .doc_comment_invalid;
+                }
+                t.idx += len;
+                continue :state .doc_comment;
+            },
+        },
+        .doc_comment_invalid => {
+            tok.tag = .invalid;
+            tok.loc = .{ .start = t.idx, .end = t.idx + 1 };
+            // the rest of the line is still a comment
+            t.idx = @intCast(std.mem.findScalarPos(u8, src, t.idx, '\n') orelse src.len);
+            return tok;
         },
     }
 
@@ -548,3 +580,40 @@ test "sigil errors" {
 //     };
 //     try std.testing.fuzz(Context{}, Context.testOne, .{});
 // }
+
+test "zero bytes" {
+    const case = "$ = int\n\x00\nstruct";
+    const expected: []const Token.Tag = &.{
+        .root_sigil, .eq,        .int_kw,
+        .invalid,    .struct_kw, .eof,
+    };
+
+    var t: Tokenizer = .init;
+    for (expected) |e| try std.testing.expectEqual(e, t.next(case).tag);
+}
+
+test "invalid bytes in doc comments" {
+    const invalid: []const [:0]const u8 = &.{
+        "\x00", "\x01", "\x1f", "\r", "\r\r", // control bytes
+        "\xc3", "\xff", "\x80", "\xc3b", "\xe2\x82", "\xed\xa0\x80", // UTF-8
+    };
+    for (invalid) |bytes| for ([_][]const u8{ " c", "" }) |rest| {
+        errdefer std.debug.print("{any} '{s}'\n", .{ bytes, rest });
+        var buf: [32]u8 = undefined;
+        const src = try std.fmt.bufPrintSentinel(&buf, "/// a {s}{s}\nint", .{ bytes, rest }, 0);
+        if (rest.len == 0 and std.mem.eql(u8, bytes, "\r")) continue; // a line ending
+
+        var t: Tokenizer = .init;
+        const tok = t.next(src);
+        try std.testing.expectEqual(.invalid, tok.tag);
+        try std.testing.expectEqual(Token.Loc{ .start = 6, .end = 7 }, tok.loc);
+        try std.testing.expectEqual(.int_kw, t.next(src).tag);
+        try std.testing.expectEqual(.eof, t.next(src).tag);
+    };
+
+    for ([_][:0]const u8{ "/// a\tb \x7f", "/// é€😀\r\n", "///" }) |src| {
+        var t: Tokenizer = .init;
+        try std.testing.expectEqual(.doc_comment_line, t.next(src).tag);
+        try std.testing.expectEqual(.eof, t.next(src).tag);
+    }
+}

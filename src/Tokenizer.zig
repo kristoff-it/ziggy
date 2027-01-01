@@ -326,6 +326,7 @@ const State = enum {
     bytes_line_end,
     comment_start,
     comment_end,
+    comment_invalid_control,
     invalid,
 };
 
@@ -346,6 +347,9 @@ pub fn init(delimiter: Delimiter) Tokenizer {
 /// first invalid sequence / control byte will be tracked. If
 /// 'first_invalid.start' is 0 then the string is valid and requires no
 /// further validation.
+///
+/// Comments that contain an invalid sequence are returned as a 'comment_line'
+/// even when 'skip_comments' is true.
 pub fn next(t: *Tokenizer, src: [:0]const u8, skip_comments: bool) Token {
     var tok: Token = .{
         .tag = undefined,
@@ -470,10 +474,12 @@ pub fn next(t: *Tokenizer, src: [:0]const u8, skip_comments: bool) Token {
             },
             '\\' => {
                 t.idx += 1;
+                t.first_invalid = .zero;
                 continue :state .bytes_line_start;
             },
             '/' => {
                 t.idx += 1;
+                t.first_invalid = .zero;
                 continue :state .comment_start;
             },
 
@@ -567,7 +573,7 @@ pub fn next(t: *Tokenizer, src: [:0]const u8, skip_comments: bool) Token {
             },
             '(' => {
                 t.idx += 1;
-                tok.tag = .union_case;
+                tok.tag = if (t.idx - tok.loc.start == 2) .invalid else .union_case;
                 tok.loc.end = t.idx;
                 return tok;
             },
@@ -592,14 +598,17 @@ pub fn next(t: *Tokenizer, src: [:0]const u8, skip_comments: bool) Token {
         .integral_leading_zero => switch (src[t.idx]) {
             'b' => {
                 t.idx += 1;
+                last_was_digit = false;
                 continue :state .integer_bin;
             },
             'o' => {
                 t.idx += 1;
+                last_was_digit = false;
                 continue :state .integer_oct;
             },
             'x' => {
                 t.idx += 1;
+                last_was_digit = false;
                 continue :state .integer_hex;
             },
             '.' => {
@@ -620,6 +629,12 @@ pub fn next(t: *Tokenizer, src: [:0]const u8, skip_comments: bool) Token {
 
         .integral_end => switch (src[t.idx]) {
             '.' => {
+                if (!last_was_digit) {
+                    tok.tag = .invalid;
+                    tok.loc.end = t.idx;
+                    return tok;
+                }
+
                 t.idx += 1;
                 last_was_digit = false;
                 continue :state .float_fraction;
@@ -886,30 +901,7 @@ pub fn next(t: *Tokenizer, src: [:0]const u8, skip_comments: bool) Token {
             },
 
             else => {
-                const len = if (src[t.idx] > 127) blk: {
-                    const len = std.unicode.utf8ByteSequenceLength(src[t.idx]) catch {
-                        if (t.first_invalid.start == 0) {
-                            t.first_invalid = .{
-                                .start = t.idx,
-                                .end = t.idx + 1,
-                            };
-                        }
-
-                        break :blk 1;
-                    };
-                    if (!std.unicode.utf8ValidateSlice(src[t.idx..][0..len])) {
-                        if (t.first_invalid.start == 0) {
-                            t.first_invalid = .{
-                                .start = t.idx,
-                                .end = t.idx + len,
-                            };
-                        }
-                    }
-
-                    break :blk len;
-                } else 1;
-
-                t.idx += len;
+                t.skipUtf8(src);
                 continue :state .bytes;
             },
         },
@@ -1025,29 +1017,7 @@ pub fn next(t: *Tokenizer, src: [:0]const u8, skip_comments: bool) Token {
             else => {
                 // Includes '\t'
 
-                const len = if (src[t.idx] > 127) blk: {
-                    const len = std.unicode.utf8ByteSequenceLength(src[t.idx]) catch {
-                        if (t.first_invalid.start == 0) {
-                            t.first_invalid = .{
-                                .start = t.idx,
-                                .end = t.idx + 1,
-                            };
-                        }
-                        break :blk 1;
-                    };
-                    if (!std.unicode.utf8ValidateSlice(src[t.idx..][0..len])) {
-                        if (t.first_invalid.start == 0) {
-                            t.first_invalid = .{
-                                .start = t.idx,
-                                .end = t.idx + len,
-                            };
-                        }
-                    }
-
-                    break :blk len;
-                } else 1;
-
-                t.idx += len;
+                t.skipUtf8(src);
                 continue :state .bytes_line_end;
             },
         },
@@ -1072,17 +1042,10 @@ pub fn next(t: *Tokenizer, src: [:0]const u8, skip_comments: bool) Token {
         .comment_end => switch (src[t.idx]) {
             0 => {
                 if (t.idx < src.len) {
-                    if (t.first_invalid.start == 0) {
-                        t.first_invalid = .{
-                            .start = t.idx,
-                            .end = t.idx + 1,
-                        };
-                    }
-                    t.idx += 1;
-                    continue :state .comment_end;
+                    continue :state .comment_invalid_control;
                 }
 
-                if (!skip_comments) {
+                if (!skip_comments or t.first_invalid.start != 0) {
                     tok.loc.end = t.idx;
                     tok.tag = .comment_line;
                     return tok;
@@ -1094,15 +1057,10 @@ pub fn next(t: *Tokenizer, src: [:0]const u8, skip_comments: bool) Token {
                 return tok;
             },
             // All control bytes except [\t\n].
-            0x1...'\t' - 1, '\n' + 1...0x1f => {
-                t.idx += 1;
-                tok.tag = .invalid_control;
-                tok.loc.end = t.idx;
-                return tok;
-            },
+            0x1...'\t' - 1, '\n' + 1...0x1f => continue :state .comment_invalid_control,
             '\n' => {
                 t.lines += 1;
-                if (!skip_comments) {
+                if (!skip_comments or t.first_invalid.start != 0) {
                     tok.loc.end = t.idx;
                     tok.tag = .comment_line;
                     t.idx += 1;
@@ -1113,30 +1071,16 @@ pub fn next(t: *Tokenizer, src: [:0]const u8, skip_comments: bool) Token {
                 continue :state .start;
             },
             else => {
-                const len = if (src[t.idx] > 127) blk: {
-                    const len = std.unicode.utf8ByteSequenceLength(src[t.idx]) catch {
-                        if (t.first_invalid.start == 0) {
-                            t.first_invalid = .{
-                                .start = t.idx,
-                                .end = t.idx + 1,
-                            };
-                        }
-                        break :blk 1;
-                    };
-                    if (!std.unicode.utf8ValidateSlice(src[t.idx..][0..len])) {
-                        if (t.first_invalid.start == 0) {
-                            t.first_invalid = .{
-                                .start = t.idx,
-                                .end = t.idx + len,
-                            };
-                        }
-                    }
-
-                    break :blk len;
-                } else 1;
-                t.idx += len;
+                t.skipUtf8(src);
                 continue :state .comment_end;
             },
+        },
+        .comment_invalid_control => {
+            tok.tag = .invalid_control;
+            tok.loc = .{ .start = t.idx, .end = t.idx + 1 };
+            // the rest of the line is still a comment
+            t.idx = @intCast(std.mem.findScalarPos(u8, src, t.idx, '\n') orelse src.len);
+            return tok;
         },
         .invalid => switch (src[t.idx]) {
             'a'...'z', 'A'...'Z', '_', '0'...'9' => {
@@ -1153,6 +1097,22 @@ pub fn next(t: *Tokenizer, src: [:0]const u8, skip_comments: bool) Token {
     }
 
     comptime unreachable;
+}
+
+/// Moves past the UTF-8 sequence at the current position. An invalid sequence
+/// only includes the continuation bytes that are really there, so that we never
+/// skip a delimiter.
+fn skipUtf8(t: *Tokenizer, src: [:0]const u8) void {
+    const start = t.idx;
+    const max_len = std.unicode.utf8ByteSequenceLength(src[start]) catch 1;
+    t.idx += 1;
+    while (t.idx - start < max_len and src[t.idx] & 0xc0 == 0x80) t.idx += 1;
+
+    if (t.first_invalid.start == 0 and
+        !std.unicode.utf8ValidateSlice(src[start..t.idx]))
+    {
+        t.first_invalid = .{ .start = start, .end = t.idx };
+    }
 }
 
 fn evenSlashes(str: []const u8) bool {
@@ -1403,6 +1363,26 @@ test "numeric literals" {
     }, false, .none);
     // zig fmt: on
 }
+
+test "numeric literals - missing digits" {
+    // zig fmt: off
+    try testCase(
+        \\.a = 0b,
+        \\.b = 0o,
+        \\.c = -0x,
+        \\.d = 0x_1,
+        \\.e = 1_.5,
+    , &.{
+        .identifier, .eql, .invalid, .comma,
+        .identifier, .eql, .invalid, .comma,
+        .identifier, .eql, .invalid, .comma,
+        .identifier, .eql, .invalid, .integer_dec, .comma,
+        .identifier, .eql, .invalid, .invalid, .comma,
+        .eof,
+    }, false, .none);
+    // zig fmt: on
+}
+
 // NOTE: invalid escape sequences still result in a bytes token
 test "string escapes" {
     // zig fmt: off
@@ -1423,4 +1403,66 @@ test "string escapes" {
         .eof,
     }, false, .none);
     // zig fmt: on
+}
+
+test "incomplete utf8 sequences" {
+    const contexts: []const struct { []const u8, []const u8, Token.Tag } = &.{
+        .{ "\"x", "\"", .bytes_escapes_or_invalid },
+        .{ "\\\\x", "\n", .bytes_line_invalid },
+        .{ "// x", "\n", .comment_line },
+    };
+    const sequences: []const []const u8 = &.{
+        "\xc3", "\xe2", "\xe2\x82", "\xf0", "\xf0\x9f", "\xf0\x9f\x98",
+    };
+
+    const gpa = std.testing.allocator;
+    for (contexts) |context| for (sequences) |seq| {
+        const open, const close, const tag = context;
+        // what follows the sequence
+        for ([_][]const u8{ "", "a", "\xc3\xa9" }) |rest| {
+            const src = try std.fmt.allocPrintSentinel(
+                gpa,
+                "{s}{s}{s}{s}.a",
+                .{ open, seq, rest, close },
+                0,
+            );
+            defer gpa.free(src);
+            var t: Tokenizer = .init(.none);
+            try std.testing.expectEqual(tag, t.next(src, true).tag);
+            try std.testing.expectEqualStrings(seq, t.first_invalid.slice(src));
+            const next_tok = t.next(src, true);
+            try std.testing.expectEqual(.identifier, next_tok.tag);
+            try std.testing.expectEqualStrings(".a", next_tok.loc.slice(src));
+        }
+
+        // at the end of the source
+        const src = try std.fmt.allocPrintSentinel(gpa, "{s}{s}", .{ open, seq }, 0);
+        defer gpa.free(src);
+        var t: Tokenizer = .init(.none);
+        try std.testing.expectEqual(
+            if (tag == .bytes_escapes_or_invalid) .invalid else tag,
+            t.next(src, true).tag,
+        );
+        try std.testing.expectEqualStrings(seq, t.first_invalid.slice(src));
+        try std.testing.expectEqual(.eof, t.next(src, true).tag);
+    };
+}
+
+test "invalid control byte in a comment" {
+    for ([_][:0]const u8{ "// c\x01 .b = \"\n.a", "// c\x00 .b = \"\n.a" }) |src| {
+        for ([_]bool{ false, true }) |skip_comments| {
+            var t: Tokenizer = .init(.none);
+            const invalid = t.next(src, skip_comments);
+            try std.testing.expectEqual(.invalid_control, invalid.tag);
+            try std.testing.expectEqual(Token.Loc{ .start = 4, .end = 5 }, invalid.loc);
+            try std.testing.expectEqual(.identifier, t.next(src, skip_comments).tag);
+            try std.testing.expectEqual(1, t.lines);
+            try std.testing.expectEqual(.eof, t.next(src, skip_comments).tag);
+        }
+    }
+}
+
+test "union cases without a name" {
+    try testCase(".(1)", &.{ .invalid, .integer_dec, .rp }, false, .none);
+    try testCase(".a(1)", &.{ .union_case, .integer_dec, .rp }, false, .none);
 }
