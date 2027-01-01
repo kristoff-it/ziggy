@@ -256,8 +256,12 @@ pub fn Dictionary(comptime T: type) type {
                 const gop = try result.fields.getOrPut(d.gpa, name);
                 if (gop.found_existing) return d.duplicateField(field_token);
                 gop.value_ptr.* = try d.deserializeOne(T, try d.next(), false);
-                if (d.peek() == .comma) _ = try d.next();
+                const has_comma = d.peek() == .comma;
+                if (has_comma) _ = try d.next();
                 field_token = try d.next();
+                if (!has_comma and field_token.tag == .identifier) {
+                    return d.unexpected(field_token);
+                }
                 continue;
             }
             comptime unreachable;
@@ -285,8 +289,12 @@ pub fn Dictionary(comptime T: type) type {
                 const gop = try result.fields.getOrPut(d.gpa, name);
                 if (gop.found_existing) return d.duplicateField(field_token);
                 gop.value_ptr.* = try d.deserializeOne(T, try d.next(), false);
-                if (d.peek() == .comma) _ = try d.next();
+                const has_comma = d.peek() == .comma;
+                if (has_comma) _ = try d.next();
                 field_token = try d.next();
+                if (!has_comma and field_token.tag != .rb) {
+                    return d.unexpected(field_token);
+                }
                 continue;
             }
             comptime unreachable;

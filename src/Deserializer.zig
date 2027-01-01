@@ -812,7 +812,7 @@ inline fn deserializeDict(
                 const has_comma = d.peek() == .comma;
                 if (has_comma) _ = try d.next();
                 field_token = try d.next();
-                if (!has_comma and field_token.tag == .identifier) {
+                if (!has_comma and field_token.tag != .rb) {
                     return d.unexpected(field_token);
                 }
                 continue :outer;
@@ -1691,4 +1691,28 @@ test "escapes in dict key" {
         &meta,
         .{},
     ));
+}
+
+test "missing commas" {
+    const Struct = struct { a: u32, b: u32 };
+    const Dictionary = root.Dictionary(u32);
+
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const cases: []const struct { [:0]const u8, []const u8 } = &.{
+        .{ ".a = 1 .b = 2", ".b" },
+        .{ ".{ .a = 1 .b = 2 }", ".b" },
+        .{ "{ \"a\": 1 \"b\": 2 }", "\"b\"" },
+    };
+    inline for (.{ Struct, Dictionary, root.Dynamic }) |T| for (cases) |case| {
+        errdefer std.debug.print("{s} {s}\n", .{ @typeName(T), case[0] });
+        var meta: Meta = .init;
+        try std.testing.expectError(
+            error.UnexpectedToken,
+            deserializeLeaky(T, arena, case[0], &meta, .{}),
+        );
+        try std.testing.expectEqualStrings(case[1], meta.error_loc.slice(case[0]));
+    };
 }
