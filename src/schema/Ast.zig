@@ -199,10 +199,7 @@ pub const Error = struct {
                     try w.print("unreferenced nested type", .{});
                 },
                 .unsupported_default => {
-                    try w.print(
-                        "default values cannot be lists, dictionaries, structs or multiline strings",
-                        .{},
-                    );
+                    try w.print("default values cannot contain dictionaries or structs", .{});
                 },
                 inline .default_syntax, .invalid_default => |tag| try tag.format(w),
             }
@@ -1010,22 +1007,14 @@ const Parser = struct {
                 .main_location = .{ .start = e.main_location.start, .end = e.main_location.end },
             });
         } else for (value.nodes[1..]) |n| switch (n.tag) {
-            .@"union",
-            .@"enum",
-            .bytes_no_escapes,
-            .bytes_escapes_or_invalid,
-            .integer,
-            .float,
-            .bool,
-            .null,
-            => {},
-            else => {
+            .dict_h, .dict_v, .struct_h, .struct_v => {
                 try p.err(.{
                     .tag = .unsupported_default,
                     .main_location = .{ .start = n.loc.start, .end = n.loc.end },
                 });
                 break;
             },
+            else => {},
         };
 
         var end = value.nodes[0].loc.end;
@@ -1749,7 +1738,8 @@ const Fmt = struct {
                                     if (f.nodes[expr_idx].next_idx != 0) {
                                         const value = f.defaults[next_default];
                                         next_default += 1;
-                                        try w.writeAll(" = ");
+                                        try w.writeAll(" =");
+                                        if (value.nodes[1].tag != .bytes_multiline) try w.writeByte(' ');
                                         try value.renderValue(f.src, indent, w);
                                     }
                                 } else {
@@ -4164,6 +4154,20 @@ test "default values" {
         \\    g: Kind = .small,
         \\    h: ?Kind = .big(.b("x")),
         \\    i: any = .foo(.bar(1)),
+        \\    k: []int = [],
+        \\    l: ?[]Kind = [.small, .big(.b("]"))],
+        \\    m: []bytes = [
+        \\        "a",
+        \\        "b",
+        \\    ],
+        \\    n: bytes =
+        \\        \\a, }
+        \\        \\"b"
+        \\    ,
+        \\    o: [][]int = [[1, 2], []],
+        \\    p: any = .foo([.bar([
+        \\        1,
+        \\    ])]),
         \\    j: int,
         \\
         \\    union Kind {
@@ -4202,7 +4206,7 @@ test "default values" {
 }
 
 test "default values - errors" {
-    const unsupported = "default values cannot be lists, dictionaries, structs or multiline strings";
+    const unsupported = "default values cannot contain dictionaries or structs";
     const cases: []const [3][]const u8 = &.{
         // default value, location, error
         .{ "int = 1.5,", "1.5", "schema: expected int found float" },
@@ -4220,9 +4224,14 @@ test "default values - errors" {
         .{ "bytes = \"a\\q\",", "\\", "invalid escape sequence" },
         .{ "K = .b(1,", "1", "missing token: ')' after union value" },
         .{ "K = .b(1 2),", "1", "missing token: ')' after union value" },
-        .{ "[]int = [1],", "[1]", unsupported },
+        .{ "[]int = [1, true],", "true", "schema: expected int found bool" },
+        .{ "[]int = [1 2],", "1", "missing token: ',' after array value" },
+        .{ "[]K = [.a, .c],", ".c", "schema: unknown union case" },
+        .{ "K = [.a],", "[.a]", "schema: expected K found []" },
+        .{ "[][]int = [[1], [true]],", "true", "schema: expected int found bool" },
+        .{ "K = .b([1]),", "[1]", "schema: expected int found []" },
         .{ "S = .{ .a = 1, },", ".{ .a = 1, }", unsupported },
-        .{ "any = .b({}),", "{}", unsupported },
+        .{ "any = [.b({})],", "{}", unsupported },
         .{ "int = 1 g: int,", "1", "missing comma after field" },
     };
 
@@ -4245,7 +4254,13 @@ test "default values - errors" {
 }
 
 test "default values - fmt" {
-    const src = "$ = R struct R { a: K=.b( .c(\n 1 ) ), b: int =2 } union K { b: L } union L { c: int }";
+    const src =
+        \\$ = R struct R {
+        \\ a: K=.b( .c(
+        \\ 1 ) ), c: []K=[.d ,.b(.c( 1))
+        \\ ], d: []int = [1,2 , ], b: int =2 }
+        \\union K { b: L, d } union L { c: int }
+    ;
     const gpa = std.testing.allocator;
     const ast = try Ast.init(gpa, src);
     defer ast.deinit(gpa);
@@ -4260,10 +4275,16 @@ test "default values - fmt" {
         \\
         \\struct R {
         \\    a: K = .b(.c(1)),
+        \\    c: []K = [.d, .b(.c(1))],
+        \\    d: []int = [
+        \\        1,
+        \\        2,
+        \\    ],
         \\    b: int = 2,
         \\}
         \\union K {
         \\    b: L,
+        \\    d,
         \\}
         \\union L {
         \\    c: int,

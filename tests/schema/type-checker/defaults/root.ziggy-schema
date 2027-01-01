@@ -14,10 +14,20 @@ struct Root {
     f_union: Kind = .custom(.max(3)),
     f_any: any = .foo(42),
     f_big: int = 18446744073709551615,
+    f_list: []int = [1, 2],
+    f_list_union: []Kind = [.big, .custom(.max(3))],
+    f_list_empty: []bytes = [],
+    f_list_nested: [][]int = [[1], [2, 3]],
+    f_union_list: Kind = .list([1, 2]),
+    f_multiline: bytes =
+        \\a
+        \\b
+    ,
 
     union Kind {
         big,
         custom: Limit,
+        list: []int,
     }
 
     union Size {

@@ -2,7 +2,7 @@ const std = @import("std");
 const ziggy = @import("ziggy");
 
 const Size = enum { small, big };
-const Kind = union(enum) { big, custom: union(enum) { max: ?u32 } };
+const Kind = union(enum) { big, custom: union(enum) { max: ?u32 }, list: []const u32 };
 var int: ziggy.Dynamic = .{ .integer = 42 };
 
 pub const RootOk = struct {
@@ -20,6 +20,12 @@ pub const RootOk = struct {
     f_union: Kind = .{ .custom = .{ .max = 3 } },
     f_any: ziggy.Dynamic = .{ .@"union" = .{ .tag = "foo", .value = &int } },
     f_big: u64 = std.math.maxInt(u64),
+    f_list: []const u32 = &.{ 1, 2 },
+    f_list_union: []const Kind = &.{ .big, .{ .custom = .{ .max = 3 } } },
+    f_list_empty: []const []const u8 = &.{},
+    f_list_nested: []const []const u32 = &.{ &.{1}, &.{ 2, 3 } },
+    f_union_list: Kind = .{ .list = &.{ 1, 2 } },
+    f_multiline: []const u8 = "a\nb",
 };
 
 pub const RootErr = struct {
@@ -36,4 +42,10 @@ pub const RootErr = struct {
     f_union: Kind = .{ .custom = .{ .max = null } },
     f_any: ziggy.Dynamic = .{ .integer = 42 },
     f_big: u64 = std.math.maxInt(u64),
+    f_list: []const u32 = &.{ 1, 3 },
+    f_list_union: []const Kind = &.{.big},
+    f_list_empty: []const []const u8 = &.{"a"},
+    f_list_nested: []const []const u32 = &.{ &.{1}, &.{2} },
+    f_union_list: Kind = .{ .list = &.{} },
+    f_multiline: []const u8 = "a",
 };

@@ -351,8 +351,13 @@ fn matchesValue(arena: Allocator, default: ziggy.Dynamic, value: anytype) bool {
         },
         .pointer => |info| if (info.size == .slice and info.child == u8)
             default == .bytes and std.mem.eql(u8, default.bytes, value)
-        else
-            true,
+        else if (info.size == .slice) blk: {
+            if (default != .array or default.array.len != value.len) break :blk false;
+            for (default.array, value) |d, v| {
+                if (!matchesValue(arena, d, v)) break :blk false;
+            }
+            break :blk true;
+        } else true,
         .@"enum" => default == .@"enum" and std.meta.stringToEnum(F, default.@"enum") == value,
         .@"union" => |info| if (info.tag_type == null) true else switch (value) {
             inline else => |payload, tag| switch (default) {

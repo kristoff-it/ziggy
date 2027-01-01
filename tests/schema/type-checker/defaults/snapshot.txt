@@ -10,3 +10,10 @@ root.RootErr.f_enum: has a default value that differs from the schema default '.
 root.RootErr.f_size: has a default value that differs from the schema default '.small'
 root.RootErr.f_union: has a default value that differs from the schema default '.custom(.max(3))'
 root.RootErr.f_any: has a default value that differs from the schema default '.foo(42)'
+root.RootErr.f_list: has a default value that differs from the schema default '[1, 2]'
+root.RootErr.f_list_union: has a default value that differs from the schema default '[.big, .custom(.max(3))]'
+root.RootErr.f_list_empty: has a default value that differs from the schema default '[]'
+root.RootErr.f_list_nested: has a default value that differs from the schema default '[[1], [2, 3]]'
+root.RootErr.f_union_list: has a default value that differs from the schema default '.list([1, 2])'
+root.RootErr.f_multiline: has a default value that differs from the schema default '\\a
+        \\b'

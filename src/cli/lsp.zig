@@ -707,7 +707,12 @@ pub fn @"textDocument/hover"(
     }
 
     if (schema.ast.fieldDefault(resolved.field_idx)) |default| {
-        out.writer.print("Default: `{s}`\n", .{default.slice(schema.src)}) catch return error.OutOfMemory;
+        const value = default.slice(schema.src);
+        if (std.mem.findScalar(u8, value, '\n') == null) {
+            out.writer.print("Default: `{s}`\n", .{value}) catch return error.OutOfMemory;
+        } else {
+            out.writer.print("Default:\n```ziggy\n{s}\n```\n", .{value}) catch return error.OutOfMemory;
+        }
     }
 
     // // container docs
