@@ -592,14 +592,17 @@ pub fn next(t: *Tokenizer, src: [:0]const u8, skip_comments: bool) Token {
         .integral_leading_zero => switch (src[t.idx]) {
             'b' => {
                 t.idx += 1;
+                last_was_digit = false;
                 continue :state .integer_bin;
             },
             'o' => {
                 t.idx += 1;
+                last_was_digit = false;
                 continue :state .integer_oct;
             },
             'x' => {
                 t.idx += 1;
+                last_was_digit = false;
                 continue :state .integer_hex;
             },
             '.' => {
@@ -620,6 +623,12 @@ pub fn next(t: *Tokenizer, src: [:0]const u8, skip_comments: bool) Token {
 
         .integral_end => switch (src[t.idx]) {
             '.' => {
+                if (!last_was_digit) {
+                    tok.tag = .invalid;
+                    tok.loc.end = t.idx;
+                    return tok;
+                }
+
                 t.idx += 1;
                 last_was_digit = false;
                 continue :state .float_fraction;
@@ -1403,6 +1412,26 @@ test "numeric literals" {
     }, false, .none);
     // zig fmt: on
 }
+
+test "numeric literals - missing digits" {
+    // zig fmt: off
+    try testCase(
+        \\.a = 0b,
+        \\.b = 0o,
+        \\.c = -0x,
+        \\.d = 0x_1,
+        \\.e = 1_.5,
+    , &.{
+        .identifier, .eql, .invalid, .comma,
+        .identifier, .eql, .invalid, .comma,
+        .identifier, .eql, .invalid, .comma,
+        .identifier, .eql, .invalid, .integer_dec, .comma,
+        .identifier, .eql, .invalid, .invalid, .comma,
+        .eof,
+    }, false, .none);
+    // zig fmt: on
+}
+
 // NOTE: invalid escape sequences still result in a bytes token
 test "string escapes" {
     // zig fmt: off
