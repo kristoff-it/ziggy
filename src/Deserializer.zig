@@ -709,7 +709,7 @@ pub fn deserializeOne(d: *const Deserializer, T: type, first: Token, top_lvl: bo
                                 continue;
                             },
                             .rsb => continue,
-                            else => return d.unexpected(first),
+                            else => return d.unexpected(try d.next()),
                         }
 
                         comptime unreachable;
@@ -1715,4 +1715,17 @@ test "missing commas" {
         );
         try std.testing.expectEqualStrings(case[1], meta.error_loc.slice(case[0]));
     };
+}
+
+test "missing comma in array" {
+    const case = "[1, 2 3]";
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    var meta: Meta = .init;
+    try std.testing.expectError(
+        error.UnexpectedToken,
+        deserializeLeaky([]const u32, arena_state.allocator(), case, &meta, .{}),
+    );
+    try std.testing.expectEqualStrings("3", meta.error_loc.slice(case));
 }
