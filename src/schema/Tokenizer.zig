@@ -161,6 +161,12 @@ pub fn next(t: *Tokenizer, src: [:0]const u8) Token {
     state: switch (State.start) {
         .start => switch (src[t.idx]) {
             0 => {
+                if (t.idx != src.len) {
+                    t.idx += 1;
+                    tok.tag = .invalid;
+                    tok.loc.end = t.idx;
+                    return tok;
+                }
                 tok.tag = .eof;
                 tok.loc.start = @intCast(src.len);
                 tok.loc.end = @intCast(src.len);
@@ -548,3 +554,15 @@ test "sigil errors" {
 //     };
 //     try std.testing.fuzz(Context{}, Context.testOne, .{});
 // }
+
+test "zero bytes" {
+    const case = "$ = int\n\x00\n/// a\x00b\nstruct";
+    const expected: []const Token.Tag = &.{
+        .root_sigil,       .eq,      .int_kw,     .invalid,
+        .doc_comment_line, .invalid, .identifier, .struct_kw,
+        .eof,
+    };
+
+    var t: Tokenizer = .init;
+    for (expected) |e| try std.testing.expectEqual(e, t.next(case).tag);
+}
