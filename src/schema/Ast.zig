@@ -587,7 +587,7 @@ const Parser = struct {
                             p.consume();
                         } else {
                             p.node().loc.end = p.prev_loc.end;
-                            if (p.tok.tag == .identifier) {
+                            if (p.nextIsField()) {
                                 try p.err(.{
                                     .tag = .{ .missing_token = "comma after field" },
                                     .main_location = p.prev_loc,
@@ -701,6 +701,11 @@ const Parser = struct {
                                     continue :parse .@"union";
                                 },
                                 .eof => {
+                                    // a parent container is missing its '}'
+                                    if (p.node().tag != .root) try p.err(.{
+                                        .tag = .unexpected_token,
+                                        .main_location = p.tok.loc,
+                                    });
                                     return p.finalize();
                                 },
                             }
@@ -838,7 +843,7 @@ const Parser = struct {
                         continue :parse p.node().tag;
                     },
 
-                    .struct_kw, .union_kw => {
+                    .struct_kw, .union_kw, .doc_comment_line => {
                         switch (p.node().tag) {
                             else => unreachable,
                             .struct_field => {
@@ -847,7 +852,7 @@ const Parser = struct {
                                     .main_location = p.prev_loc,
                                 });
                             },
-                            .union_field => {
+                            .union_field => if (p.nextIsField()) {
                                 try p.err(.{
                                     .tag = .{ .missing_token = "comma after field" },
                                     .main_location = p.prev_loc,
@@ -915,21 +920,10 @@ const Parser = struct {
                     },
 
                     .struct_kw, .union_kw => {
-                        switch (p.node().tag) {
-                            else => unreachable,
-                            .struct_field => {
-                                try p.err(.{
-                                    .tag = .{ .missing_token = "type expression" },
-                                    .main_location = p.prev_loc,
-                                });
-                            },
-                            .union_field => {
-                                try p.err(.{
-                                    .tag = .{ .missing_token = "comma after field" },
-                                    .main_location = p.prev_loc,
-                                });
-                            },
-                        }
+                        try p.err(.{
+                            .tag = .{ .missing_token = "type expression" },
+                            .main_location = p.prev_loc,
+                        });
 
                         p.node().loc.end = p.prev_loc.end;
                         p.up();
@@ -1117,6 +1111,14 @@ const Parser = struct {
             => {},
         }
         return p.errors.append(p.gpa, e);
+    }
+
+    /// True if the next token that isn't a doc comment starts a field.
+    fn nextIsField(p: *const Parser) bool {
+        var t = p.tokenizer;
+        var tok = p.tok;
+        while (tok.tag == .doc_comment_line) tok = t.next(p.src);
+        return tok.tag == .identifier;
     }
 
     fn setDocs(p: *Parser, loc: Loc) void {
@@ -4140,4 +4142,69 @@ test "validate required fields when the document is empty" {
     try std.testing.expectEqual(1, errors.len);
     try std.testing.expect(errors[0].tag == .missing_field);
     try std.testing.expectEqualStrings("a", errors[0].tag.missing_field);
+}
+
+test "missing commas" {
+    const cases: []const struct { usize, [:0]const u8 } = &.{
+        .{ 0, "$ = A struct A { a: int }" },
+        .{ 1, "$ = A struct A { a: int b: int }" },
+        .{ 1, "$ = A struct A { a: int /// b\n b: int }" },
+        .{ 2, "$ = A struct A { a: int\n/// b\n/// b\nb: int\n/// c\nc: int }" },
+        .{ 1, "$ = A union A { a: int /// b\n b }" },
+        .{ 1, "$ = A union A { a /// b\n b }" },
+        // optional before declarations
+        .{ 0, "$ = A struct A { a: int struct B {} }" },
+        .{ 0, "$ = A struct A { a: int /// B\n struct B {} }" },
+        .{ 0, "$ = A union A { a struct B {} }" },
+        .{ 0, "$ = A union A { a /// B\n struct B {} }" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case[1]});
+        const ast: Ast = try .init(std.testing.allocator, case[1]);
+        defer ast.deinit(std.testing.allocator);
+
+        try std.testing.expectEqual(case[0] != 0, ast.has_syntax_errors);
+        try std.testing.expectEqual(case[0], ast.errors.len);
+        for (ast.errors) |err| {
+            try std.testing.expectEqualStrings("comma after field", err.tag.missing_token);
+        }
+    }
+}
+
+test "missing bracket after an empty declaration" {
+    const cases: []const [:0]const u8 = &.{
+        "$ = A struct A { struct B {}",
+        "$ = A struct A { a: int, union B { struct C {} }",
+        "$ = A struct A { union B { struct C {}",
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case});
+        const ast: Ast = try .init(std.testing.allocator, case);
+        defer ast.deinit(std.testing.allocator);
+
+        try std.testing.expect(ast.has_syntax_errors);
+        try std.testing.expectEqual(1, ast.errors.len);
+        try std.testing.expect(ast.errors[0].tag == .unexpected_token);
+    }
+}
+
+test "missing type expressions" {
+    const cases: []const [:0]const u8 = &.{
+        "$ = A struct A { a struct B {} }",
+        "$ = A struct A { a /// b\n b: int }",
+        "$ = A struct A { a: struct B {} }",
+        "$ = A union A { a: struct B {} }",
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case});
+        const ast: Ast = try .init(std.testing.allocator, case);
+        defer ast.deinit(std.testing.allocator);
+
+        try std.testing.expect(ast.has_syntax_errors);
+        try std.testing.expectEqual(1, ast.errors.len);
+        try std.testing.expectStringStartsWith(
+            ast.errors[0].tag.missing_token,
+            "type expression",
+        );
+    }
 }
