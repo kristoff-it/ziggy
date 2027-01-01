@@ -760,7 +760,7 @@ const Parser = struct {
                             continue :container m.state;
                         },
                         .rb => {
-                            p.node().loc.end = p.prev_loc.end;
+                            p.node().loc.end = p.tok.loc.end;
                             p.up();
                             try p.rejectDocs();
                             p.consume();
@@ -4141,4 +4141,30 @@ test "validate required fields when the document is empty" {
     try std.testing.expectEqual(1, errors.len);
     try std.testing.expect(errors[0].tag == .missing_field);
     try std.testing.expectEqualStrings("a", errors[0].tag.missing_field);
+}
+
+test "fmt - declarations without an empty line between them" {
+    const case =
+        \\$ = A
+        \\
+        \\struct A {
+        \\    a: int,
+        \\
+        \\    struct C {
+        \\        c: int,
+        \\    }
+        \\    struct D {}
+        \\}
+        \\struct B {
+        \\    b: int,
+        \\}
+        \\
+        \\union E {
+        \\    e,
+        \\}
+        \\
+    ;
+    const ast: Ast = try .init(std.testing.allocator, case);
+    defer ast.deinit(std.testing.allocator);
+    try std.testing.expectFmt(case, "{f}", .{ast.fmt(case)});
 }
