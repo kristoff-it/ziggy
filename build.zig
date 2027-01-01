@@ -1,6 +1,5 @@
 const std = @import("std");
 const zon = @import("build.zig.zon");
-const afl = @import("afl_kit");
 
 /// The full Ziggy parsing functionality is available at build time.
 pub const ziggy = @import("src/root.zig");
@@ -551,6 +550,7 @@ pub fn setupFuzzStep(
     if (!(b.option(bool, "fuzz", "enable fuzzing") orelse false)) {
         return;
     }
+    const afl = b.lazyImport(@This(), "afl_kit") orelse return;
 
     const afl_obj = b.addObject(.{
         .name = "fuzz",
