@@ -706,6 +706,10 @@ pub fn @"textDocument/hover"(
         out.writer.print("\n", .{}) catch return error.OutOfMemory;
     }
 
+    if (schema.ast.fieldDefault(resolved.field_idx)) |default| {
+        out.writer.print("Default: `{s}`\n", .{default.slice(schema.src)}) catch return error.OutOfMemory;
+    }
+
     // // container docs
     // if (resolved.field_idx != 0) blk: {
     //     const scope_node = schema.ast.nodes[resolved.scope_idx];
