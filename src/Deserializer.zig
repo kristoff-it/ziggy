@@ -624,7 +624,10 @@ pub fn deserializeOne(d: *const Deserializer, T: type, first: Token, top_lvl: bo
                         std.meta.FieldEnum(T),
                         skip_fields,
                         @enumFromInt(idx),
-                    ) != null) return d.unknownField(field_token);
+                    ) != null) {
+                        if (std.mem.eql(u8, f_name, name)) return d.unknownField(field_token);
+                        continue;
+                    }
 
                     // We skip seen fields to optimize the happy path
                     if (!seen.isSet(idx) and std.mem.eql(u8, f_name, name)) {
@@ -798,7 +801,10 @@ inline fn deserializeDict(
                 std.meta.FieldEnum(T),
                 skip_fields,
                 @enumFromInt(idx),
-            ) != null) return d.unknownField(field_token);
+            ) != null) {
+                if (std.mem.eql(u8, f_name, name)) return d.unknownField(field_token);
+                continue;
+            }
 
             // We skip seen fields to optimize the happy path
             if (!seen.isSet(idx) and std.mem.eql(u8, f_name, name)) {
@@ -993,6 +999,38 @@ test "struct - optional comma" {
 
     try std.testing.expectEqualStrings("bar", c.foo);
     try std.testing.expectEqual(false, c.bar);
+}
+
+test "struct - skip fields" {
+    const Case = struct {
+        a: usize,
+        skipped: *anyopaque = undefined,
+        b: usize,
+
+        pub const ziggy_options: root.Options(@This()) = .{
+            .skip_fields = &.{.skipped},
+        };
+    };
+
+    var meta: Meta = undefined;
+    const gpa = std.testing.allocator;
+    for ([_][:0]const u8{
+        ".a = 1, .b = 2",
+        ".b = 2, .a = 1",
+        \\{"a": 1, "b": 2}
+    }) |case| {
+        const c = try deserializeLeaky(Case, gpa, case, &meta, .{});
+        try std.testing.expectEqual(1, c.a);
+        try std.testing.expectEqual(2, c.b);
+    }
+
+    for ([_][:0]const u8{
+        ".a = 1, .skipped = 3, .b = 2",
+        \\{"a": 1, "skipped": 3, "b": 2}
+    }) |case| try std.testing.expectError(
+        error.UnknownField,
+        deserializeLeaky(Case, gpa, case, &meta, .{}),
+    );
 }
 
 test "string" {
