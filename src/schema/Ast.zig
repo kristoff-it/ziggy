@@ -701,6 +701,11 @@ const Parser = struct {
                                     continue :parse .@"union";
                                 },
                                 .eof => {
+                                    // a parent container is missing its '}'
+                                    if (p.node().tag != .root) try p.err(.{
+                                        .tag = .unexpected_token,
+                                        .main_location = p.tok.loc,
+                                    });
                                     return p.finalize();
                                 },
                             }
@@ -4171,5 +4176,22 @@ test "missing commas" {
         for (ast.errors) |err| {
             try std.testing.expectEqualStrings("comma after field", err.tag.missing_token);
         }
+    }
+}
+
+test "missing bracket after an empty declaration" {
+    const cases: []const [:0]const u8 = &.{
+        "$ = A struct A { struct B {}",
+        "$ = A struct A { a: int, union B { struct C {} }",
+        "$ = A struct A { union B { struct C {}",
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case});
+        const ast: Ast = try .init(std.testing.allocator, case);
+        defer ast.deinit(std.testing.allocator);
+
+        try std.testing.expect(ast.has_syntax_errors);
+        try std.testing.expectEqual(1, ast.errors.len);
+        try std.testing.expect(ast.errors[0].tag == .unexpected_token);
     }
 }
