@@ -2091,6 +2091,9 @@ pub fn validate(
                                     },
                                     .main_location = node.loc,
                                 });
+                                ziggy_it.skip();
+                                assert(ziggy_it.next() == .exit);
+                                continue;
                             },
                         }
                     },
@@ -3492,6 +3495,18 @@ test "validate unions" {
             \\60:65 schema: expected {:} found bool
             \\80:84 schema: missing union value of type {:}int
             \\98:106 schema: expected Bar found bytes
+            \\
+            ,
+        },
+        .{
+            \\.bar = .qux(1),
+            \\.baz = {"a": .qux(.qux(1))},
+            \\.bax = {},
+            \\.bor = {},
+            \\.boz = {},
+            ,
+            \\7:14 schema: expected bool found union
+            \\29:42 schema: expected bool found union
             \\
             ,
         },
