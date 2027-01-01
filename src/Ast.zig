@@ -1727,3 +1727,13 @@ test "syntax error" {
     defer ast.deinit(std.testing.allocator);
     try std.testing.expectFmt(case, "{f}", .{ast.fmt(case, .plain)});
 }
+
+test "only invalid strings are reported" {
+    const case = ".a = \"\x01\",\n.b = \\\\ok\n,\n.c = \\\\ok\n,\n";
+
+    const ast = try Ast.init(std.testing.allocator, case, .{});
+    defer ast.deinit(std.testing.allocator);
+    try std.testing.expectEqual(1, ast.errors.len);
+    try std.testing.expect(ast.errors[0].tag == .invalid_control);
+    try std.testing.expectEqualStrings("\x01", ast.errors[0].main_location.slice(case));
+}

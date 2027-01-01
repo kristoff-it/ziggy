@@ -470,10 +470,12 @@ pub fn next(t: *Tokenizer, src: [:0]const u8, skip_comments: bool) Token {
             },
             '\\' => {
                 t.idx += 1;
+                t.first_invalid = .zero;
                 continue :state .bytes_line_start;
             },
             '/' => {
                 t.idx += 1;
+                t.first_invalid = .zero;
                 continue :state .comment_start;
             },
 
