@@ -968,7 +968,8 @@ fn renderComments(
     while (tok.tag == .comment_line) : (tok = t.next(src, false)) {
         if (first) {
             if (!at_newline.*) {
-                if (t.lines > 1) {
+                const space = src[last_end..tok.loc.start];
+                if (std.mem.findScalar(u8, space, '\n') != null) {
                     try w.writeAll("\n");
                     try w.splatByteAll(' ', indent * 4);
                 } else try w.writeAll(" ");
@@ -1751,4 +1752,23 @@ test "fmt - newline at the end" {
         defer ast.deinit(std.testing.allocator);
         try std.testing.expectFmt(case[1], "{f}", .{ast.fmt(case[0], .plain)});
     }
+}
+
+test "fmt - last comment without a newline" {
+    const cases: []const []const u8 = &.{
+        ".a = 1,\n// end\n",
+        ".a = 1, // end\n",
+        "1\n// end\n",
+        "1 // end\n",
+        ".a = .{\n    .b = 1,\n    // end\n}\n",
+        ".a = [\n    1, // one\n    // end\n]\n",
+    };
+    const gpa = std.testing.allocator;
+    for (cases) |case| for ([_]usize{ 0, 1 }) |cut| {
+        const src = try gpa.dupeSentinel(u8, case[0 .. case.len - cut], 0);
+        defer gpa.free(src);
+        const ast = try Ast.init(gpa, src, .{});
+        defer ast.deinit(gpa);
+        try std.testing.expectFmt(case, "{f}", .{ast.fmt(src, .plain)});
+    };
 }
