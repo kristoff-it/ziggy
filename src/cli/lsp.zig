@@ -333,7 +333,19 @@ pub fn @"textDocument/completion"(
     log.debug("resolved scope {} node {t} [{s}]", .{ resolved.scope_idx, ziggy_node.tag, ziggy_node.loc.slice(doc.src) });
 
     outer: switch (ziggy_node.tag) {
-        else => return null,
+        .root,
+        .dict_h,
+        .dict_v,
+        .@"union",
+        .@"enum",
+        .bytes_no_escapes,
+        .bytes_escapes_or_invalid,
+        .bytes_multiline,
+        .integer,
+        .float,
+        .bool,
+        .null,
+        => return null,
         .array_h, .array_v, .array_element => continue :outer .missing_value,
         .struct_field, .dict_field => {
             // TODO: value-side resolution
@@ -494,7 +506,16 @@ pub fn @"textDocument/completion"(
                         },
                     }
                 },
-                else => return null,
+                // The document has an array, but the type is not a list: this is
+                // the token after the type.
+                .comma,
+                .rb,
+                .doc_comment_line,
+                .struct_kw,
+                .union_kw,
+                .eof,
+                => return null,
+                .invalid, .root_sigil, .lb, .eq, .colon => unreachable,
             };
 
             return .{ .completion_items = completions };

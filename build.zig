@@ -521,10 +521,21 @@ pub fn setupTestStep(
             .capabilities = .{},
         } });
         try lspMessage(&in.writer, .{ .method = "initialized", .params = .{} });
-        // the last round has a schema with an error
-        for ([_][]const u8{ schema, schema ++ schema }, 0..) |schema_src, round| {
+        const rounds = [_]struct { []const u8, []const []const u8 }{
+            .{ schema, docs },
+            // a schema with an error
+            .{ schema ++ schema, docs },
+            // everything that can follow a type
+            .{ "$ = any", &.{"[ ]"} },
+            .{ "$ = any struct A { a: any }", &.{"[ ]"} },
+            .{ "$ = any union A { a: any }", &.{"[ ]"} },
+            .{ "$ = any /// A\nstruct A { a: any }", &.{"[ ]"} },
+            .{ "$ = A struct A { a: any, b: any }", &.{".a = [ ], .b = [ ]"} },
+        };
+        for (rounds, 0..) |r, round| {
+            const schema_src, const round_docs = r;
             try lspOpen(&in.writer, b.fmt("file:///test/{}.ziggy-schema", .{round}), "ziggy-schema", schema_src);
-            for (docs) |doc| for (0..doc.len + 1) |len| {
+            for (round_docs) |doc| for (0..doc.len + 1) |len| {
                 const uri = b.fmt("file:///test/{}.ziggy", .{round});
                 try lspOpen(&in.writer, uri, "ziggy", doc[0..len]);
                 for ([_][]const u8{ "hover", "definition", "completion" }) |request| {
