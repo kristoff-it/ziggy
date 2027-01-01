@@ -709,6 +709,8 @@ const Parser = struct {
         retry: switch (p.tok.tag) {
             else => {},
             .invalid_control => {
+                // unlike in strings, we can't keep the byte when formatting
+                p.has_syntax_errors = true;
                 try p.err(.{ .tag = .invalid_control, .main_location = p.tok.loc });
                 p.tok = p.tokenizer.next(p.src, true);
                 continue :retry p.tok.tag;
@@ -989,11 +991,14 @@ fn renderComments(
     at_newline.* |= !first;
 }
 
-/// Skips comments, also those with invalid bytes.
+/// Skips comments, also those with invalid bytes, and invalid control bytes.
 fn nextSkipInvalid(t: *Tokenizer, src: [:0]const u8) Token {
     while (true) {
         const tok = t.next(src, true);
-        if (tok.tag != .comment_line) return tok;
+        switch (tok.tag) {
+            .comment_line, .invalid_control => {},
+            else => return tok,
+        }
     }
 }
 
@@ -1766,4 +1771,26 @@ test "invalid utf8 in comments" {
         "{f}",
         .{ast.fmt(case, .plain)},
     );
+}
+
+test "invalid control bytes outside strings" {
+    const cases: []const struct { [:0]const u8, bool } = &.{
+        .{ ".a\x01 = 1", true },
+        .{ "\x01.a = 1,", true },
+        .{ ".a = 1,\x01", true },
+        .{ ".a = [1, \x002]", true },
+        .{ ".a = 1, // \x01", true },
+        .{ ".a = 1, // \x00", true },
+        .{ ".a = \"\x01\"", false },
+        .{ ".a = \\\\\x01", false },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case[0]});
+        const ast = try Ast.init(std.testing.allocator, case[0], .{});
+        defer ast.deinit(std.testing.allocator);
+        try std.testing.expectEqual(1, ast.errors.len);
+        try std.testing.expect(ast.errors[0].tag == .invalid_control);
+        try std.testing.expect(ast.errors[0].main_location.slice(case[0])[0] <= 1);
+        try std.testing.expectEqual(case[1], ast.has_syntax_errors);
+    }
 }

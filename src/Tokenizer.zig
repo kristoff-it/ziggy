@@ -347,8 +347,8 @@ pub fn init(delimiter: Delimiter) Tokenizer {
 /// 'first_invalid.start' is 0 then the string is valid and requires no
 /// further validation.
 ///
-/// Comments that contain an invalid sequence or control byte are returned as a
-/// 'comment_line' even when 'skip_comments' is true.
+/// Comments that contain an invalid sequence are returned as a 'comment_line'
+/// even when 'skip_comments' is true.
 pub fn next(t: *Tokenizer, src: [:0]const u8, skip_comments: bool) Token {
     var tok: Token = .{
         .tag = undefined,
@@ -1041,14 +1041,11 @@ pub fn next(t: *Tokenizer, src: [:0]const u8, skip_comments: bool) Token {
         .comment_end => switch (src[t.idx]) {
             0 => {
                 if (t.idx < src.len) {
-                    if (t.first_invalid.start == 0) {
-                        t.first_invalid = .{
-                            .start = t.idx,
-                            .end = t.idx + 1,
-                        };
-                    }
+                    tok.tag = .invalid_control;
+                    tok.loc.start = t.idx;
                     t.idx += 1;
-                    continue :state .comment_end;
+                    tok.loc.end = t.idx;
+                    return tok;
                 }
 
                 if (!skip_comments or t.first_invalid.start != 0) {
@@ -1064,8 +1061,9 @@ pub fn next(t: *Tokenizer, src: [:0]const u8, skip_comments: bool) Token {
             },
             // All control bytes except [\t\n].
             0x1...'\t' - 1, '\n' + 1...0x1f => {
-                t.idx += 1;
                 tok.tag = .invalid_control;
+                tok.loc.start = t.idx;
+                t.idx += 1;
                 tok.loc.end = t.idx;
                 return tok;
             },
