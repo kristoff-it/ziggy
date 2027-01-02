@@ -1811,6 +1811,10 @@ pub fn validate(
         seen_fields_stack.deinit(gpa);
     }
 
+    // dict keys that had escape sequences
+    var unescaped_keys: std.heap.ArenaAllocator = .init(gpa);
+    defer unescaped_keys.deinit();
+
     var errors: std.ArrayList(ValidationError) = .empty;
     defer errors.deinit(gpa);
 
@@ -2231,7 +2235,14 @@ pub fn validate(
                                         if (any_ziggy_start == null) any_ziggy_start = node;
                                     }
                                 }
-                                const gop = try map.getOrPut(gpa, name);
+                                const key = if (name_tok.tag == .bytes_escapes_or_invalid) blk: {
+                                    var aw: Writer.Allocating = .init(unescaped_keys.allocator());
+                                    name_tok.parseBytesWithEscapes(ziggy_src, &aw.writer) catch {
+                                        return error.OutOfMemory;
+                                    };
+                                    break :blk aw.written();
+                                } else name;
+                                const gop = try map.getOrPut(gpa, key);
                                 if (gop.found_existing) {
                                     try errors.append(gpa, .{
                                         .tag = .duplicate_field,
@@ -3414,6 +3425,17 @@ test "validate dicts" {
             \\.boz = {"a": .{.qux = {"x": 10}}, "b": .{.qux = {"x": 10, "y": 20, "z": 30}}, "c": .{.qux = {}}},
             ,
             "",
+        },
+        .{
+            \\.bar = false,
+            \\.baz = {"a": true, "\x61": true, "\u0061b": true, "\\x61": true, "a\n": true},
+            \\.bor = {"\"": {}, "\x22": {"\t": .{.qux = {"x": 1, "\x78": 2}}}},
+            ,
+            \\33:39 duplicate field
+            \\111:117 duplicate field
+            \\144:150 duplicate field
+            \\
+            ,
         },
     };
 
