@@ -70,8 +70,7 @@ module.exports = grammar({
 
     number: (_) => {
       const decimalDigits = /[_0-9]+/;
-      const signedInteger = seq(optional("-"), decimalDigits);
-      const exponentPart = seq(choice("e", "E"), signedInteger);
+      const exponentPart = seq(/[eE][-+]?/, decimalDigits);
 
       const decimalIntegerLiteral = seq(
         optional("-"),
@@ -88,9 +87,9 @@ module.exports = grammar({
         seq(decimalIntegerLiteral, optional(exponentPart)),
       );
 
-      const binLiteral = seq("0b", /[_01]+/);
-      const octLiteral = seq("0o", /[_0-7]+/);
-      const hexLiteral = seq("0x", /[_0-9a-fA-F]+/);
+      const binLiteral = seq(optional("-"), "0b", /[_01]+/);
+      const octLiteral = seq(optional("-"), "0o", /[_0-7]+/);
+      const hexLiteral = seq(optional("-"), "0x", /[_0-9a-fA-F]+/);
 
       return choice(
         "nan",
@@ -108,7 +107,7 @@ module.exports = grammar({
     null: (_) => "null",
 
     // comment: _ => token(seq('//', token.immediate(/[^!]/), /.*/)),
-    comment: (_) => token(seq("//", /.*/, "\n")),
+    comment: (_) => token(seq("//", /.*/)),
   },
 });
 
