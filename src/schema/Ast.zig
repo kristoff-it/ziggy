@@ -1203,217 +1203,110 @@ const Parser = struct {
             }
         }
 
-        if (p.errors.items.len > 0) return;
+        if (p.errors.items.len == 0) try p.validateFiniteTypes();
+    }
 
-        var unexplored_paths: std.ArrayList(struct {
-            field: FieldIterator.DirectContainerField,
-            depth: u32,
-            last_option: bool = true,
-        }) = .empty;
-        defer unexplored_paths.deinit(p.gpa);
+    /// Reports the structs and unions that no document can fit, because a value
+    /// of them would never end. A struct ends if all of its fields do, a union
+    /// if one of them does.
+    fn validateFiniteTypes(p: *Parser) !void {
+        const containers = p.scopes.keys();
 
-        // key is container_idx
-        var known_good_containers: std.AutoHashMapUnmanaged(u32, void) = .empty;
-        defer known_good_containers.deinit(p.gpa);
+        // All of these are indexed like `containers`.
 
-        // key is a union container idx
-        var loopy_unions: std.AutoHashMapUnmanaged(u32, std.ArrayList(struct {
-            container_idx: u32,
-            container_kind: ContainerInfo.Kind,
-            container_name: Loc,
-            field_name: Loc,
-        })) = .empty;
-        defer {
-            var it = loopy_unions.iterator();
-            while (it.next()) |entry| entry.value_ptr.deinit(p.gpa);
-            loopy_unions.deinit(p.gpa);
+        // The fields that are still missing to know that the type ends, 0 if it
+        // does. One is enough for a union.
+        const missing = try p.gpa.alloc(u32, containers.len);
+        defer p.gpa.free(missing);
+        // The last item of `users` for the type, 0 if there is none.
+        const last_user = try p.gpa.alloc(u32, containers.len);
+        defer p.gpa.free(last_user);
+        @memset(last_user, 0);
+        // The walk that came to the type first, 0 if none did.
+        const walks = try p.gpa.alloc(u32, containers.len);
+        defer p.gpa.free(walks);
+        @memset(walks, 0);
+
+        // One for each field that needs another type to end.
+        var users: std.ArrayList(struct { container: u32, prev: u32 }) = .empty;
+        defer users.deinit(p.gpa);
+        try users.append(p.gpa, undefined);
+
+        var finite: std.ArrayList(u32) = .empty;
+        defer finite.deinit(p.gpa);
+
+        for (containers[1..], missing[1..], 1..) |container_idx, *m, i| {
+            m.* = 0;
+            var it = p.fieldIterator(container_idx);
+            if (it.container_kind == .@"union") {
+                if (it.next_field_idx == 0) try p.err(.{
+                    .tag = .empty_union,
+                    .main_location = containerInfoImpl(p.nodes.items, p.src, container_idx).name,
+                });
+                if (it.next_field_idx == 0 or it.unionAnyTerminal()) {
+                    try finite.append(p.gpa, @intCast(i));
+                    continue;
+                }
+            }
+            while (it.nextDirectContainer()) |field| {
+                const target = p.scopes.getIndex(field.target_container_idx).?;
+                try users.append(p.gpa, .{ .container = @intCast(i), .prev = last_user[target] });
+                last_user[target] = @intCast(users.items.len - 1);
+                m.* += 1;
+            }
+            if (m.* == 0) try finite.append(p.gpa, @intCast(i));
+            if (it.container_kind == .@"union") m.* = 1;
         }
 
-        // key is container_idx
-        var dfs_path: std.AutoArrayHashMapUnmanaged(u32, struct {
-            container_kind: ContainerInfo.Kind,
-            container_name: Loc,
-            outbound_field: Loc,
-            last_option: bool, // always true for struct fields
-        }) = .empty;
-        defer dfs_path.deinit(p.gpa);
-
-        const top_lvl_names = p.scopes.get(0).?.types;
-        for (top_lvl_names.values()) |top_level_container_idx| {
-            // log.debug("exploring top level type {}", .{top_level_container_idx});
-            assert(unexplored_paths.items.len == 0);
-            assert(dfs_path.entries.len == 0);
-
-            if (known_good_containers.contains(top_level_container_idx)) continue;
-
-            var fi: FieldIterator = .init(p.nodes.items, &p.scopes, p.src, top_level_container_idx);
-            while (fi.nextDirectContainer()) |field| try unexplored_paths.append(p.gpa, .{
-                .field = field,
-                .depth = 0,
-            });
-
-            defer {
-                // assert(dfs_path.entries.len == 1);
-                dfs_path.shrinkRetainingCapacity(0);
-            }
-
-            explore: while (unexplored_paths.pop()) |ux| {
-                dfs_path.shrinkRetainingCapacity(ux.depth);
-
-                const source_container_idx = p.nodes.items[ux.field.node_idx].parent_idx;
-                if (known_good_containers.contains(source_container_idx)) {
-                    continue :explore;
-                }
-
-                const source_container = containerInfoImpl(p.nodes.items, p.src, source_container_idx);
-
-                const gop_p = try dfs_path.getOrPut(p.gpa, source_container_idx);
-                if (gop_p.found_existing) {
-                    const suffix_keys = dfs_path.keys()[gop_p.index..];
-                    const suffix = dfs_path.values()[gop_p.index..];
-                    for (suffix_keys, suffix) |union_idx, step| {
-                        // Don't report a loop if any step is a union that has not
-                        // beeen exhausted yet or if it is already known to be good.
-                        if (step.container_kind == .@"union" and (!step.last_option or
-                            known_good_containers.contains(union_idx)))
-                        {
-                            log.debug("saving {} union steps for {}", .{ suffix.len, union_idx });
-                            const gop_lu = try loopy_unions.getOrPut(p.gpa, union_idx);
-                            if (!gop_lu.found_existing) gop_lu.value_ptr.* = .empty;
-                            try gop_lu.value_ptr.ensureUnusedCapacity(p.gpa, suffix.len);
-                            for (suffix_keys, suffix) |k, s| gop_lu.value_ptr.appendAssumeCapacity(.{
-                                .container_idx = k,
-                                .container_kind = s.container_kind,
-                                .container_name = s.container_name,
-                                .field_name = s.outbound_field,
-                            });
-
-                            continue :explore;
-                        }
-                    }
-
-                    var loopy_containers: std.AutoArrayHashMapUnmanaged(u32, void) = .empty;
-                    defer loopy_containers.deinit(p.gpa);
-                    try loopy_containers.ensureUnusedCapacity(p.gpa, @intCast(suffix.len));
-                    for (suffix_keys, suffix) |container_idx, step| {
-                        const gop_lc = try loopy_containers.getOrPut(p.gpa, container_idx);
-                        if (gop_lc.found_existing) continue;
-
-                        try p.err(.{
-                            .tag = .{ .infinite_loop_container = step.container_kind },
-                            .main_location = step.container_name,
-                        });
-
-                        switch (step.container_kind) {
-                            .@"struct" => {
-                                try p.err(.{
-                                    .tag = .infinite_loop_field,
-                                    .main_location = step.outbound_field,
-                                });
-                            },
-                            .@"union" => {
-                                var kv = loopy_unions.fetchRemove(container_idx) orelse continue;
-                                defer kv.value.deinit(p.gpa);
-                                for (kv.value.items) |saved_step| {
-                                    const gops = try loopy_containers.getOrPut(p.gpa, saved_step.container_idx);
-                                    if (gops.found_existing) continue;
-                                    try p.err(.{
-                                        .tag = .{ .infinite_loop_container = saved_step.container_kind },
-                                        .main_location = saved_step.container_name,
-                                    });
-                                    if (saved_step.container_kind == .@"struct") {
-                                        try p.err(.{
-                                            .tag = .infinite_loop_field,
-                                            .main_location = saved_step.field_name,
-                                        });
-                                    }
-                                }
-                            },
-                        }
-                    }
-                    return;
-                }
-
-                gop_p.value_ptr.* = .{
-                    .container_kind = source_container.kind,
-                    .container_name = source_container.name,
-                    .outbound_field = ux.field.name_loc,
-                    .last_option = ux.last_option,
-                };
-
-                // log.debug("field '{s}' ({}) of {t} {s} ({}) resolved to type ({})\n", .{
-                //     ux.field.name_loc.slice(p.src),
-                //     ux.field.node_idx,
-                //     source_container.kind,
-                //     source_container.name.slice(p.src),
-                //     source_container_idx,
-                //     ux.field.target_container_idx,
-                // });
-
-                var it = p.fieldIterator(ux.field.target_container_idx);
-                switch (it.container_kind) {
-                    .@"struct" => {
-                        var first = true;
-                        while (it.nextDirectContainer()) |field| {
-                            try unexplored_paths.append(p.gpa, .{
-                                .field = field,
-                                .depth = @intCast(dfs_path.entries.len),
-                                .last_option = first,
-                            });
-                            first = false;
-                        }
-
-                        if (first) {
-                            for (dfs_path.keys(), dfs_path.values()) |container_idx, step| {
-                                switch (step.container_kind) {
-                                    .@"struct" => if (step.last_option) {
-                                        try known_good_containers.put(p.gpa, container_idx, {});
-                                    },
-                                    .@"union" => {
-                                        try known_good_containers.put(p.gpa, container_idx, {});
-                                        _ = loopy_unions.remove(container_idx);
-                                    },
-                                }
-                            }
-                            continue :explore;
-                        }
-                    },
-                    .@"union" => {
-                        if (it.unionAnyTerminal()) {
-                            try known_good_containers.put(p.gpa, ux.field.target_container_idx, {});
-                            continue :explore;
-                        }
-                        var first = true;
-                        while (it.nextDirectContainer()) |f| {
-                            try unexplored_paths.append(p.gpa, .{
-                                .field = f,
-                                .depth = @intCast(dfs_path.entries.len),
-                                .last_option = first,
-                            });
-                            first = false;
-                        }
-
-                        // no empty unions
-                        if (first) return p.err(.{
-                            .tag = .empty_union,
-                            .main_location = ux.field.target_container_name,
-                        });
-                    },
-                }
+        while (finite.pop()) |i| {
+            var user_idx = last_user[i];
+            while (user_idx != 0) {
+                const user = users.items[user_idx];
+                user_idx = user.prev;
+                if (missing[user.container] == 0) continue;
+                missing[user.container] -= 1;
+                if (missing[user.container] == 0) try finite.append(p.gpa, user.container);
             }
         }
 
-        // no loops detected, check for unreachable nested types
-        // for (p.scopes.values()[1..]) |scope| {
-        //     for (scope.values()) |container_idx| {
-        //         if (!known_good_containers.contains(container_idx)) {
-        //             try p.err(.{
-        //                 .tag = .unreachable_type,
-        //                 .main_location = containerInfo(p.nodes.items, p.src, container_idx).name,
-        //             });
-        //         }
-        //     }
-        // }
+        // A type that doesn't end has a field with another one, so following
+        // these fields always ends up in a loop.
+        for (1..containers.len) |walk| {
+            var i = walk;
+            while (missing[i] != 0 and walks[i] == 0) {
+                walks[i] = @intCast(walk);
+                i = p.endlessField(i, missing).target;
+            }
+            if (walks[i] != walk) continue;
+
+            const start = i;
+            while (true) {
+                const info = containerInfoImpl(p.nodes.items, p.src, containers[i]);
+                const field = p.endlessField(i, missing);
+                try p.err(.{
+                    .tag = .{ .infinite_loop_container = info.kind },
+                    .main_location = info.name,
+                });
+                if (info.kind == .@"struct") try p.err(.{
+                    .tag = .infinite_loop_field,
+                    .main_location = field.name_loc,
+                });
+                i = field.target;
+                if (i == start) break;
+            }
+        }
+    }
+
+    /// Returns the first field with a type that doesn't end.
+    fn endlessField(p: *Parser, i: usize, missing: []const u32) struct {
+        name_loc: Loc,
+        target: usize,
+    } {
+        var it = p.fieldIterator(p.scopes.keys()[i]);
+        while (it.nextDirectContainer()) |field| {
+            const target = p.scopes.getIndex(field.target_container_idx).?;
+            if (missing[target] != 0) return .{ .name_loc = field.name_loc, .target = target };
+        } else unreachable;
     }
 
     fn fieldIterator(p: *Parser, container_idx: u32) FieldIterator {
@@ -1430,10 +1323,7 @@ const Parser = struct {
 
         const DirectContainerField = struct {
             name_loc: Loc,
-            node_idx: u32,
-            target_container_name: Loc,
             target_container_idx: u32,
-            // target_container_kind: ContainerKind,
         };
 
         fn init(
@@ -1492,8 +1382,6 @@ const Parser = struct {
                             tok.loc.slice(fi.src),
                         ).?;
 
-                        const target_info = containerInfoImpl(fi.nodes, fi.src, target_idx);
-
                         const name_loc = blk: {
                             t.idx = field.loc.start;
                             const name_tok = t.next(fi.src);
@@ -1503,10 +1391,7 @@ const Parser = struct {
 
                         return .{
                             .name_loc = name_loc,
-                            .node_idx = fi.next_field_idx,
                             .target_container_idx = target_idx,
-                            .target_container_name = target_info.name,
-                            // .target_container_kind = target.kind,
                         };
                     },
                 }
@@ -4140,4 +4025,101 @@ test "validate required fields when the document is empty" {
     try std.testing.expectEqual(1, errors.len);
     try std.testing.expect(errors[0].tag == .missing_field);
     try std.testing.expectEqualStrings("a", errors[0].tag.missing_field);
+}
+
+test "infinite loops" {
+    const cases: []const [2][:0]const u8 = &.{
+        // a union that holds itself and another union
+        .{
+            \\$ = Effect
+            \\union Effect { twice: Effect, add: Amount }
+            \\union Amount { all, some: int }
+            ,
+            "",
+        },
+        .{
+            \\$ = A
+            \\struct A { a: ?A, b: []A, c: {:}B }
+            \\struct B { a: A }
+            ,
+            "",
+        },
+        // another field after the one that leads to the loop
+        .{
+            \\$ = Room
+            \\struct Room { next: Room, door: Door }
+            \\struct Door { name: bytes }
+            ,
+            \\2:8 this struct is part of an infinite loop
+            \\2:15 this field leads to a type part of an infinite loop
+            \\
+            ,
+        },
+        // only the loop is reported, not what leads to it
+        .{
+            \\$ = A
+            \\struct A { b: B }
+            \\union B { c: C, b: B }
+            \\struct C { d: bytes, b: B }
+            ,
+            \\3:7 all fields of this union lead to a type part of an infinite loop
+            \\4:8 this struct is part of an infinite loop
+            \\4:22 this field leads to a type part of an infinite loop
+            \\
+            ,
+        },
+        // every loop, nested types that are not used too
+        .{
+            \\$ = A
+            \\struct A { a: A }
+            \\struct B {
+            \\    union C { c: C }
+            \\}
+            ,
+            \\2:8 this struct is part of an infinite loop
+            \\2:12 this field leads to a type part of an infinite loop
+            \\4:11 all fields of this union lead to a type part of an infinite loop
+            \\
+            ,
+        },
+        .{
+            \\$ = A
+            \\union A {}
+            ,
+            \\2:7 unions must have at least one field
+            \\
+            ,
+        },
+    };
+
+    const gpa = std.testing.allocator;
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        const ast: Ast = try .init(gpa, case[0]);
+        defer ast.deinit(gpa);
+
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        for (ast.errors) |err| {
+            const sel = err.main_location.getSelection(case[0]);
+            try aw.writer.print("{}:{} {f}\n", .{ sel.start.line, sel.start.col, err.tag });
+        }
+        try std.testing.expectEqualStrings(case[1], aw.written());
+    }
+}
+
+test "infinite loops - many paths" {
+    // 2^1000 paths lead to the last struct
+    const gpa = std.testing.allocator;
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    try aw.writer.writeAll("$ = T0\n");
+    for (0..1000) |i| try aw.writer.print("struct T{} {{ a: T{}, b: T{} }}\n", .{ i, i + 1, i + 1 });
+    try aw.writer.writeAll("struct T1000 {}\n");
+    const src = try aw.toOwnedSliceSentinel(0);
+    defer gpa.free(src);
+
+    const ast: Ast = try .init(gpa, src);
+    defer ast.deinit(gpa);
+    try std.testing.expectEqual(0, ast.errors.len);
 }
