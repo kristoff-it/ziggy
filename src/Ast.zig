@@ -863,9 +863,8 @@ pub const Iterator = struct {
                     }
 
                     idx = node.parent_idx;
-                    it.state = .{ .done = enter.from_idx };
-                    return;
                 }
+                it.state = .{ .done = enter.from_idx };
             },
             .exit, .done => {},
         }

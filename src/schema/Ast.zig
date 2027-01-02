@@ -1811,6 +1811,10 @@ pub fn validate(
         seen_fields_stack.deinit(gpa);
     }
 
+    // dict keys that had escape sequences
+    var unescaped_keys: std.heap.ArenaAllocator = .init(gpa);
+    defer unescaped_keys.deinit();
+
     var errors: std.ArrayList(ValidationError) = .empty;
     defer errors.deinit(gpa);
 
@@ -2000,9 +2004,7 @@ pub fn validate(
                     },
                     .@"union" => {
                         switch (expr.tag) {
-                            .any_kw => if (any_ziggy_start == null) {
-                                any_ziggy_start = node;
-                            },
+                            .any_kw => {},
                             .identifier, .opt_identifier => {
                                 const scope = scopes_stack.last().?;
                                 const container_name = expr.loc.slice(schema_src);
@@ -2091,6 +2093,9 @@ pub fn validate(
                                     },
                                     .main_location = node.loc,
                                 });
+                                ziggy_it.skip();
+                                assert(ziggy_it.next() == .exit);
+                                continue;
                             },
                         }
                     },
@@ -2230,7 +2235,14 @@ pub fn validate(
                                         if (any_ziggy_start == null) any_ziggy_start = node;
                                     }
                                 }
-                                const gop = try map.getOrPut(gpa, name);
+                                const key = if (name_tok.tag == .bytes_escapes_or_invalid) blk: {
+                                    var aw: Writer.Allocating = .init(unescaped_keys.allocator());
+                                    name_tok.parseBytesWithEscapes(ziggy_src, &aw.writer) catch {
+                                        return error.OutOfMemory;
+                                    };
+                                    break :blk aw.written();
+                                } else name;
+                                const gop = try map.getOrPut(gpa, key);
                                 if (gop.found_existing) {
                                     try errors.append(gpa, .{
                                         .tag = .duplicate_field,
@@ -2259,10 +2271,11 @@ pub fn validate(
                         }
                     },
                     .array_element => {
-                        if (expr.tag == .any_kw) {
-                            if (any_ziggy_start == null) any_ziggy_start = node;
-                        } else {
+                        if (expr.tag != .any_kw) {
                             type_expr_idx += 1;
+                            if (type_expr_stack.items[type_expr_idx].tag == .any_kw) {
+                                if (any_ziggy_start == null) any_ziggy_start = node;
+                            }
                         }
                     },
                 }
@@ -2347,6 +2360,7 @@ pub fn validate(
 
                         assert(type_expr_stack.items[type_expr_idx].tag == .any_kw);
                         if (node == start) {
+                            if (node.tag == .@"union") type_expr_stack.items.len = type_expr_idx;
                             any_ziggy_start = null;
                             type_expr_idx -= 1;
                         }
@@ -3286,7 +3300,6 @@ test "validate structs" {
             \\9:10 schema: missing field 'qux'
             \\22:44 schema: unknown field
             \\45:46 schema: missing field 'qix'
-            \\59:60 schema: missing field 'bax'
             \\
             ,
         },
@@ -3413,6 +3426,17 @@ test "validate dicts" {
             ,
             "",
         },
+        .{
+            \\.bar = false,
+            \\.baz = {"a": true, "\x61": true, "\u0061b": true, "\\x61": true, "a\n": true},
+            \\.bor = {"\"": {}, "\x22": {"\t": .{.qux = {"x": 1, "\x78": 2}}}},
+            ,
+            \\33:39 duplicate field
+            \\111:117 duplicate field
+            \\144:150 duplicate field
+            \\
+            ,
+        },
     };
 
     const gpa = std.testing.allocator;
@@ -3493,6 +3517,18 @@ test "validate unions" {
             \\60:65 schema: expected {:} found bool
             \\80:84 schema: missing union value of type {:}int
             \\98:106 schema: expected Bar found bytes
+            \\
+            ,
+        },
+        .{
+            \\.bar = .qux(1),
+            \\.baz = {"a": .qux(.qux(1))},
+            \\.bax = {},
+            \\.bor = {},
+            \\.boz = {},
+            ,
+            \\7:14 schema: expected bool found union
+            \\29:42 schema: expected bool found union
             \\
             ,
         },
@@ -3673,6 +3709,80 @@ test "validate nested any" {
             \\246:247 schema: expected Bar found int
             \\249:252 duplicate field
             \\254:255 schema: expected Bar found int
+            \\
+            ,
+        },
+    };
+
+    const gpa = std.testing.allocator;
+
+    const schema_ast: Ast = try .init(gpa, schema_src);
+    defer schema_ast.deinit(gpa);
+
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        const ziggy_ast: ZiggyAst = try .init(gpa, case[0], .{});
+        defer ziggy_ast.deinit(gpa);
+
+        try std.testing.expectEqual(0, ziggy_ast.errors.len);
+
+        const errors = try schema_ast.validate(gpa, schema_src, ziggy_ast, case[0]);
+        defer gpa.free(errors);
+
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+
+        for (errors) |err| {
+            try aw.writer.print("{}:{} {f}\n", .{
+                err.main_location.start,
+                err.main_location.end,
+                err.tag,
+            });
+        }
+        try std.testing.expectEqualStrings(case[1], aw.written());
+    }
+}
+
+test "validate any in lists and unions" {
+    const schema_src =
+        \\$ = Root
+        \\
+        \\struct Root {
+        \\    a: []any,
+        \\    b: {:}[]any,
+        \\    c: [][]any,
+        \\    d: []U,
+        \\    e: int,
+        \\}
+        \\
+        \\union U { x: any, y: int, z: []any }
+        \\
+    ;
+
+    const cases: []const [2][:0]const u8 = &.{
+        .{
+            \\.a = [.{ .a = 1, .b = 2 }, .a(1), .b(.c([2])), { "a": .d(1) }, [3], 4],
+            \\.b = { "a": [.{ .a = .b(1) }, 2], "b": [], "c": [.a(1), [2], 3] },
+            \\.c = [[.a(1), 2], [], [.{ .a = [1] }, 3]],
+            \\.d = [.x(1), .y(2), .x(.{ .a = .b(1) }), .z([.a(1), 2]), .y(3)],
+            \\.e = 1,
+            ,
+            "",
+        },
+        .{
+            \\.a = [.{ .a = 1, .a = 2 }],
+            \\.b = { "a": [.a(1)], "b": 2 },
+            \\.c = [[.a(1)], 2],
+            \\.d = [.x(1), .y("s"), .x(.x(1)), 3, .z(.a(1))],
+            \\.e = .a(1),
+            ,
+            \\17:19 duplicate field
+            \\54:55 schema: expected [] found int
+            \\74:75 schema: expected [] found int
+            \\94:97 schema: expected int found bytes
+            \\111:112 schema: expected U found int
+            \\117:122 schema: expected [] found union
+            \\131:136 schema: expected int found union
             \\
             ,
         },
