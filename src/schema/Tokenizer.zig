@@ -120,12 +120,10 @@ pub const Token = struct {
                 .end = undefined,
             };
 
-            for (code[0..self.start]) |c| {
-                if (c == '\n') {
-                    selection.start.line += 1;
-                    selection.start.col = 1;
-                } else selection.start.col += 1;
-            }
+            const before = code[0..self.start];
+            const line_start = if (std.mem.findScalarLast(u8, before, '\n')) |i| i + 1 else 0;
+            selection.start.line += @intCast(std.mem.countScalar(u8, before, '\n'));
+            selection.start.col += @intCast(before.len - line_start);
 
             selection.end = selection.start;
             for (code[self.start..self.end]) |c| {

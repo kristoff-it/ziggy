@@ -199,12 +199,10 @@ pub const Token = struct {
                 .end = undefined,
             };
 
-            for (code[0..loc.start]) |c| {
-                if (c == '\n') {
-                    selection.start.line += 1;
-                    selection.start.col = 1;
-                } else selection.start.col += 1;
-            }
+            const before = code[0..loc.start];
+            const line_start = if (std.mem.findScalarLast(u8, before, '\n')) |i| i + 1 else 0;
+            selection.start.line += @intCast(std.mem.countScalar(u8, before, '\n'));
+            selection.start.col += @intCast(before.len - line_start);
 
             selection.end = selection.start;
             for (code[loc.start..loc.end]) |c| {
@@ -1205,6 +1203,20 @@ fn testCase(
         const lines: u32 = @intCast(std.mem.count(u8, case, "\n"));
         try std.testing.expectEqual(lines, t.lines);
     }
+}
+
+test "selection" {
+    const src = "a\n\nbc\nd";
+    const expected: [src.len + 1][2]u32 = .{
+        .{ 1, 1 }, .{ 1, 2 }, .{ 2, 1 }, .{ 3, 1 },
+        .{ 3, 2 }, .{ 3, 3 }, .{ 4, 1 }, .{ 4, 2 },
+    };
+    for (expected, 0..) |position, start| for (expected[start..], start..) |end_position, end| {
+        const loc: Token.Loc = .{ .start = @intCast(start), .end = @intCast(end) };
+        const sel = loc.getSelection(src);
+        try std.testing.expectEqual(position, .{ sel.start.line, sel.start.col });
+        try std.testing.expectEqual(end_position, .{ sel.end.line, sel.end.col });
+    };
 }
 
 test "basics" {
